@@ -32,6 +32,7 @@ Dependencies:
 
 Author: Stock Portfolio Builder
 """
+import logging
 import os
 import pandas as pd
 from sqlalchemy import text
@@ -40,6 +41,62 @@ import fetch_secrets
 import db_connectors
 from data_contracts import DataContractError, STOCK_PRICE_EXPORT_SCHEMA, validate_dataframe
 from ticker_cleanup_utils import canonicalize_ticker
+
+
+# Canonical model_type values accepted by the Python layer. The MySQL ENUM on
+# model_hyperparameters must include the same set (see ddl.sql / migrate_add_ridge_svr).
+VALID_MODEL_TYPES = ("rf", "xgb", "lstm", "tcn", "ridge", "svr")
+
+_ENUM_MIGRATION_SQL = (
+    "ALTER TABLE model_hyperparameters "
+    "MODIFY COLUMN model_type "
+    "ENUM('rf', 'xgb', 'lstm', 'tcn', 'ridge', 'svr') NOT NULL;"
+)
+
+
+class HyperparameterStorageError(RuntimeError):
+    """Raised when hyperparameter cache read/write fails for a non-miss reason.
+
+    Callers should treat this as a real failure (schema mismatch, permissions,
+    connectivity after secrets resolved, etc.) rather than a soft cache miss.
+    """
+
+    def __init__(self, message, *, ticker=None, model_type=None, cause=None):
+        super().__init__(message)
+        self.ticker = ticker
+        self.model_type = model_type
+        self.cause = cause
+
+
+def _looks_like_enum_or_schema_error(exc: BaseException) -> bool:
+    """Heuristic for MySQL ENUM / truncation / bad model_type writes."""
+    msg = str(exc).lower()
+    needles = (
+        "data truncated",
+        "incorrect enum",
+        "truncated for column",
+        "1265",  # MySQL ER warning: data truncated
+        "1366",  # incorrect string value
+        "enum(",
+        "model_type",
+        "check constraint",
+        "cannot convert",
+    )
+    return any(n in msg for n in needles)
+
+
+def _format_hp_storage_error(action: str, ticker, model_type, exc: BaseException) -> str:
+    base = (
+        f"Failed to {action} hyperparameters for ticker={ticker!r} "
+        f"model_type={model_type!r}: {exc}"
+    )
+    if model_type in ("ridge", "svr") or _looks_like_enum_or_schema_error(exc):
+        base += (
+            " | Likely schema mismatch: model_hyperparameters.model_type ENUM may still be "
+            "('rf','xgb','lstm','tcn') without 'ridge'/'svr'. Apply: "
+            f"{_ENUM_MIGRATION_SQL}"
+        )
+    return base
 
 
 def _prepare_stock_price_export_batch(stock_price_data_df):
@@ -921,7 +978,7 @@ def export_stock_price_data(stock_price_data_df=""):
         
         # Now insert the new data
         stock_price_data_df.to_sql(name="stock_price_data", con=db_con, index=False, if_exists="append")
-        print(f"[OK] Exported {len(stock_price_data_df)} price records for {ticker}")
+        logger.info("%s", f"[OK] Exported {len(stock_price_data_df)} price records for {ticker}")
 
     except Exception as e:
         raise KeyError(f"Could not export from stock_price_data_df to stock_price_data in the database. Error: {e}") from e
@@ -1138,7 +1195,7 @@ def export_stock_financial_data(stock_financial_data_df=""):
         stock_income_stmt_data_df.to_sql(name="stock_income_stmt_data", con=db_con, index=False, if_exists="append")
         stock_balancesheet_data_df.to_sql(name="stock_balancesheet_data", con=db_con, index=False, if_exists="append")
         stock_cash_flow_data_df.to_sql(name="stock_cash_flow_data", con=db_con, index=False, if_exists="append")
-        print(f"[OK] Exported financial data for {ticker}")
+        logger.info("%s", f"[OK] Exported financial data for {ticker}")
 
     except Exception as e:
         raise KeyError(f"Could not export from stock_financial_data_df to stock_income_stmt_data, stock_balancesheet_data and stock_cash_flow_data in the database. Error: {e}") from e
@@ -1286,11 +1343,11 @@ def export_stock_ratio_data(stock_ratio_data_df=""):
                 stock_ratio_data_df = stock_ratio_data_df[~stock_ratio_data_df['date'].isin(existing_date_set)]
                 
                 if stock_ratio_data_df.empty:
-                    print(f"   ↳ No new ratio records to insert (all {len(existing_date_set)} dates already exist)")
+                    logger.info("%s", f"   ↳ No new ratio records to insert (all {len(existing_date_set)} dates already exist)")
                     return
         
     except Exception as e:
-        print(f"⚠️  WARNING: Could not check existing records: {e}")
+        logger.warning("%s", f"⚠️  WARNING: Could not check existing records: {e}")
         # Continue anyway - duplicates will be caught by database constraints if any
 
     try:
@@ -1423,7 +1480,7 @@ def get_newest_financial_date(stock_ticker: str, include_quarterly: bool = True)
         return newest_date, source
         
     except Exception as e:
-        print(f"Warning: Could not get newest financial date for {stock_ticker}: {e}")
+        logger.warning("%s", f"Warning: Could not get newest financial date for {stock_ticker}: {e}")
         return None, None
 
 
@@ -1471,7 +1528,7 @@ def get_last_ratio_financial_date(stock_ticker: str) -> tuple:
         return last_ratio_date, financial_date_used
         
     except Exception as e:
-        print(f"Warning: Could not get last ratio financial date for {stock_ticker}: {e}")
+        logger.warning("%s", f"Warning: Could not get last ratio financial date for {stock_ticker}: {e}")
         return None, None
 
 
@@ -1533,7 +1590,7 @@ def get_all_financial_dates(stock_ticker: str, include_quarterly: bool = True) -
         return result.reset_index(drop=True)
         
     except Exception as e:
-        print(f"Warning: Could not get financial dates for {stock_ticker}: {e}")
+        logger.warning("%s", f"Warning: Could not get financial dates for {stock_ticker}: {e}")
         return pd.DataFrame(columns=['date', 'source'])
 
 
@@ -1622,7 +1679,7 @@ def get_quarterly_fetch_metadata(ticker: str) -> dict:
         
     except Exception as e:
         # Table might not exist yet - return empty metadata
-        print(f"   ↳ Note: Could not get quarterly fetch metadata: {e}")
+        logger.info("%s", f"   ↳ Note: Could not get quarterly fetch metadata: {e}")
         return {
             'last_fetch_date': None,
             'last_quarter_end': None,
@@ -1673,7 +1730,7 @@ def update_quarterly_fetch_metadata(ticker: str, last_quarter_end=None, quarters
         return True
         
     except Exception as e:
-        print(f"   ↳ Warning: Could not update quarterly fetch metadata: {e}")
+        logger.warning("%s", f"   ↳ Warning: Could not update quarterly fetch metadata: {e}")
         return False
 
 
@@ -1764,7 +1821,7 @@ def get_existing_quarterly_dates(ticker: str, table_type: str = 'income') -> lis
         return dates
         
     except Exception as e:
-        print(f"Warning: Could not check existing quarterly dates: {e}")
+        logger.warning("%s", f"Warning: Could not check existing quarterly dates: {e}")
         return []
 
 
@@ -1788,7 +1845,7 @@ def import_quarterly_income_data(ticker: str) -> pd.DataFrame:
         return df
         
     except Exception as e:
-        print(f"Warning: Could not import quarterly income data: {e}")
+        logger.warning("%s", f"Warning: Could not import quarterly income data: {e}")
         return pd.DataFrame()
 
 
@@ -1812,7 +1869,7 @@ def import_quarterly_balancesheet_data(ticker: str) -> pd.DataFrame:
         return df
         
     except Exception as e:
-        print(f"Warning: Could not import quarterly balance sheet data: {e}")
+        logger.warning("%s", f"Warning: Could not import quarterly balance sheet data: {e}")
         return pd.DataFrame()
 
 
@@ -1836,7 +1893,7 @@ def import_quarterly_cashflow_data(ticker: str) -> pd.DataFrame:
         return df
         
     except Exception as e:
-        print(f"Warning: Could not import quarterly cash flow data: {e}")
+        logger.warning("%s", f"Warning: Could not import quarterly cash flow data: {e}")
         return pd.DataFrame()
 
 
@@ -1860,7 +1917,7 @@ def count_quarterly_reports(ticker: str) -> int:
         return int(df['cnt'].iloc[0])
         
     except Exception as e:
-        print(f"Warning: Could not count quarterly reports: {e}")
+        logger.warning("%s", f"Warning: Could not count quarterly reports: {e}")
         return 0
 
 
@@ -1914,7 +1971,7 @@ def export_quarterly_income_stmt(quarterly_income_df):
         filtered_df = _filter_to_valid_columns(quarterly_income_df, QUARTERLY_INCOME_COLUMNS)
         
         if filtered_df.empty or len(filtered_df.columns) < 2:
-            print(f"   ↳ No valid quarterly income columns to export")
+            logger.info("%s", f"   ↳ No valid quarterly income columns to export")
             return
         
         filtered_df.to_sql(
@@ -1923,7 +1980,7 @@ def export_quarterly_income_stmt(quarterly_income_df):
             index=False,
             if_exists="append"
         )
-        print(f"   ✓ Exported {len(filtered_df)} quarterly income statement records")
+        logger.info("%s", f"   ✓ Exported {len(filtered_df)} quarterly income statement records")
         
     except Exception as e:
         raise KeyError(f"Could not export quarterly income statement: {e}") from e
@@ -1965,7 +2022,7 @@ def export_quarterly_balancesheet(quarterly_bs_df):
         filtered_df = _filter_to_valid_columns(quarterly_bs_df, QUARTERLY_BALANCESHEET_COLUMNS)
         
         if filtered_df.empty or len(filtered_df.columns) < 2:
-            print(f"   ↳ No valid quarterly balance sheet columns to export")
+            logger.info("%s", f"   ↳ No valid quarterly balance sheet columns to export")
             return
         
         filtered_df.to_sql(
@@ -1974,7 +2031,7 @@ def export_quarterly_balancesheet(quarterly_bs_df):
             index=False,
             if_exists="append"
         )
-        print(f"   ✓ Exported {len(filtered_df)} quarterly balance sheet records")
+        logger.info("%s", f"   ✓ Exported {len(filtered_df)} quarterly balance sheet records")
         
     except Exception as e:
         raise KeyError(f"Could not export quarterly balance sheet: {e}") from e
@@ -2016,7 +2073,7 @@ def export_quarterly_cashflow(quarterly_cf_df):
         filtered_df = _filter_to_valid_columns(quarterly_cf_df, QUARTERLY_CASHFLOW_COLUMNS)
         
         if filtered_df.empty or len(filtered_df.columns) < 2:
-            print(f"   ↳ No valid quarterly cash flow columns to export")
+            logger.info("%s", f"   ↳ No valid quarterly cash flow columns to export")
             return
         
         filtered_df.to_sql(
@@ -2025,7 +2082,7 @@ def export_quarterly_cashflow(quarterly_cf_df):
             index=False,
             if_exists="append"
         )
-        print(f"   ✓ Exported {len(filtered_df)} quarterly cash flow records")
+        logger.info("%s", f"   ✓ Exported {len(filtered_df)} quarterly cash flow records")
         
     except Exception as e:
         raise KeyError(f"Could not export quarterly cash flow: {e}") from e
@@ -2212,69 +2269,76 @@ def export_stock_prediction_extended(
         
         if price_col is None:
             raise ValueError("Forecast DataFrame must contain a price column")
-        
+
+        # Use the future window only. The forecast frame also contains history,
+        # so iloc[90] on the full object is an old actual close, not day 90.
+        window = forecast_df
+        if "prediction_std" in forecast_df.columns and forecast_df["prediction_std"].notna().any():
+            window = forecast_df.loc[forecast_df["prediction_std"].notna()]
+        elif len(forecast_df) > 90:
+            window = forecast_df.tail(90)
+        if window is None or window.empty:
+            window = forecast_df.tail(90) if len(forecast_df) > 90 else forecast_df
+        window = window.reset_index(drop=True)
+
         # Prediction horizons to store (in trading days)
         horizons = [30, 60, 90, 252]  # ~1 month, 2 months, 3 months, 1 year
-        
+
         records = []
         for horizon in horizons:
-            if horizon < len(forecast_df):
-                raw_price = forecast_df[price_col].iloc[horizon]
-                if raw_price is None or (isinstance(raw_price, float) and pd.isna(raw_price)):
-                    continue  # Skip horizons with missing predictions
-                predicted_price = float(raw_price)
-                
-                # Calculate predicted return
-                if current_price > 0:
-                    predicted_return = (predicted_price - current_price) / current_price
-                else:
-                    predicted_return = None
-                
-                # Calculate target date
-                target_date = prediction_date + datetime.timedelta(days=int(horizon * 365 / 252))
-                
-                # Get confidence intervals if available
-                conf_lower_5 = None
-                conf_lower_16 = None
-                conf_upper_84 = None
-                conf_upper_95 = None
-                pred_std = None
-                
-                # Check for uncertainty columns (guard against None/NaN)
-                if 'lower_95' in forecast_df.columns and forecast_df['lower_95'].iloc[horizon] is not None:
-                    val = forecast_df['lower_95'].iloc[horizon]
-                    conf_lower_5 = float(val) if not pd.isna(val) else None
-                if 'lower_68' in forecast_df.columns and forecast_df['lower_68'].iloc[horizon] is not None:
-                    val = forecast_df['lower_68'].iloc[horizon]
-                    conf_lower_16 = float(val) if not pd.isna(val) else None
-                if 'upper_68' in forecast_df.columns and forecast_df['upper_68'].iloc[horizon] is not None:
-                    val = forecast_df['upper_68'].iloc[horizon]
-                    conf_upper_84 = float(val) if not pd.isna(val) else None
-                if 'upper_95' in forecast_df.columns and forecast_df['upper_95'].iloc[horizon] is not None:
-                    val = forecast_df['upper_95'].iloc[horizon]
-                    conf_upper_95 = float(val) if not pd.isna(val) else None
-                if 'std' in forecast_df.columns and forecast_df['std'].iloc[horizon] is not None:
-                    val = forecast_df['std'].iloc[horizon]
-                    pred_std = float(val) if not pd.isna(val) else None
-                
-                records.append({
-                    'prediction_date': prediction_date,
-                    'ticker': ticker,
-                    'prediction_horizon_days': horizon,
-                    'target_date': target_date,
-                    'predicted_price': predicted_price,
-                    'current_price': current_price,
-                    'predicted_return': predicted_return,
-                    'confidence_lower_5': conf_lower_5,
-                    'confidence_lower_16': conf_lower_16,
-                    'confidence_upper_84': conf_upper_84,
-                    'confidence_upper_95': conf_upper_95,
-                    'model_type': model_type,
-                    'model_version': model_version,
-                    'prediction_std': pred_std,
-                    'mc_dropout_used': mc_dropout_used,
-                    'mc_iterations': mc_iterations if mc_dropout_used else None
-                })
+            if horizon > len(window):
+                continue
+            idx = horizon - 1
+            raw_price = window[price_col].iloc[idx]
+            if raw_price is None or (isinstance(raw_price, float) and pd.isna(raw_price)):
+                continue
+            predicted_price = float(raw_price)
+
+            if current_price > 0:
+                predicted_return = (predicted_price - current_price) / current_price
+            else:
+                predicted_return = None
+
+            target_date = prediction_date + datetime.timedelta(days=int(horizon * 365 / 252))
+
+            conf_lower_5 = None
+            conf_lower_16 = None
+            conf_upper_84 = None
+            conf_upper_95 = None
+            pred_std = None
+
+            def _optional_float(frame, column):
+                if column not in frame.columns:
+                    return None
+                val = frame[column].iloc[idx]
+                if val is None or pd.isna(val):
+                    return None
+                return float(val)
+
+            conf_lower_5 = _optional_float(window, "lower_95")
+            conf_lower_16 = _optional_float(window, "lower_68")
+            conf_upper_84 = _optional_float(window, "upper_68")
+            conf_upper_95 = _optional_float(window, "upper_95")
+            pred_std = _optional_float(window, "std")
+
+            records.append({
+                'prediction_date': prediction_date,
+                'ticker': ticker,
+                'prediction_horizon_days': horizon,
+                'target_date': target_date,
+                'predicted_price': predicted_price,
+                'current_price': current_price,
+                'predicted_return': predicted_return,
+                'confidence_lower_5': conf_lower_5,
+                'confidence_lower_16': conf_lower_16,
+                'confidence_upper_84': conf_upper_84,
+                'confidence_upper_95': conf_upper_95,
+                'model_type': model_type,
+                'model_version': model_version,
+                'prediction_std': pred_std,
+                'mc_dropout_used': mc_dropout_used,
+                'mc_iterations': mc_iterations if mc_dropout_used else None
+            })
         
         if records:
             prediction_df = pd.DataFrame(records)
@@ -2781,7 +2845,7 @@ def get_model_status_for_all_tickers(max_age_days=30):
         db_host, db_user, db_pass, db_name = fetch_secrets.secret_import()
         db_con = db_connectors.pandas_mysql_connector(db_host, db_user, db_pass, db_name)
     except Exception as e:
-        print(f"[WARNING] Could not connect to database: {e}")
+        logger.warning("%s", f"[WARNING] Could not connect to database: {e}")
         return pd.DataFrame()
     
     try:
@@ -2799,7 +2863,7 @@ def get_model_status_for_all_tickers(max_age_days=30):
         """
         return pd.read_sql(query, db_con, params={'max_age': max_age_days})
     except Exception as e:
-        print(f"[WARNING] Could not query model status: {e}")
+        logger.warning("%s", f"[WARNING] Could not query model status: {e}")
         return pd.DataFrame()
 
 
@@ -2824,7 +2888,7 @@ def get_tickers_needing_training(max_age_days=30, required_model_types=None):
         db_host, db_user, db_pass, db_name = fetch_secrets.secret_import()
         db_con = db_connectors.pandas_mysql_connector(db_host, db_user, db_pass, db_name)
     except Exception as e:
-        print(f"[WARNING] Could not connect to database: {e}")
+        logger.warning("%s", f"[WARNING] Could not connect to database: {e}")
         return {'untrained': [], 'stale': [], 'fresh': []}
     
     try:
@@ -2870,7 +2934,7 @@ def get_tickers_needing_training(max_age_days=30, required_model_types=None):
             'fresh': sorted(fresh)
         }
     except Exception as e:
-        print(f"[WARNING] Could not determine training needs: {e}")
+        logger.warning("%s", f"[WARNING] Could not determine training needs: {e}")
         return {'untrained': [], 'stale': [], 'fresh': []}
 
 
@@ -2890,7 +2954,7 @@ def get_tickers_needing_prediction(max_prediction_age_days=1):
         db_host, db_user, db_pass, db_name = fetch_secrets.secret_import()
         db_con = db_connectors.pandas_mysql_connector(db_host, db_user, db_pass, db_name)
     except Exception as e:
-        print(f"[WARNING] Could not connect to database: {e}")
+        logger.warning("%s", f"[WARNING] Could not connect to database: {e}")
         return {'needs_prediction': [], 'recently_predicted': []}
     
     try:
@@ -2920,7 +2984,7 @@ def get_tickers_needing_prediction(max_prediction_age_days=1):
             'recently_predicted': sorted(list(recently_predicted))
         }
     except Exception as e:
-        print(f"[WARNING] Could not determine prediction needs: {e}")
+        logger.warning("%s", f"[WARNING] Could not determine prediction needs: {e}")
         return {'needs_prediction': [], 'recently_predicted': []}
 
 
@@ -2938,7 +3002,7 @@ def get_tickers_with_predictions(max_age_days=7):
         db_host, db_user, db_pass, db_name = fetch_secrets.secret_import()
         db_con = db_connectors.pandas_mysql_connector(db_host, db_user, db_pass, db_name)
     except Exception as e:
-        print(f"[WARNING] Could not connect to database: {e}")
+        logger.warning("%s", f"[WARNING] Could not connect to database: {e}")
         return []
     
     try:
@@ -2951,7 +3015,7 @@ def get_tickers_with_predictions(max_age_days=7):
         result = pd.read_sql(query, db_con, params={'max_age': max_age_days})
         return result['ticker'].tolist() if not result.empty else []
     except Exception as e:
-        print(f"[WARNING] Could not query prediction tickers: {e}")
+        logger.warning("%s", f"[WARNING] Could not query prediction tickers: {e}")
         return []
 
 
@@ -2970,7 +3034,7 @@ def get_prediction_summary(ticker, max_age_days=7):
         db_host, db_user, db_pass, db_name = fetch_secrets.secret_import()
         db_con = db_connectors.pandas_mysql_connector(db_host, db_user, db_pass, db_name)
     except Exception as e:
-        print(f"[WARNING] Could not connect to database: {e}")
+        logger.warning("%s", f"[WARNING] Could not connect to database: {e}")
         return None
     
     try:
@@ -2994,14 +3058,29 @@ def get_prediction_summary(ticker, max_age_days=7):
         
         if result.empty:
             return None
-        
+
+        horizons = result.to_dict('records')
+        current_price = result['current_price'].iloc[0]
+        path_score = {}
+        try:
+            from pipeline_config import get_pred_config
+            from prediction_runtime_controls import path_score_from_horizons
+            path_score = path_score_from_horizons(
+                horizons,
+                current_price=current_price,
+                prediction_config=get_pred_config(),
+            )
+        except Exception:
+            path_score = {}
+
         return {
             'prediction_date': result['prediction_date'].iloc[0],
-            'current_price': result['current_price'].iloc[0],
-            'horizons': result.to_dict('records')
+            'current_price': current_price,
+            'horizons': horizons,
+            'path_score': path_score,
         }
     except Exception as e:
-        print(f"[WARNING] Could not query prediction summary: {e}")
+        logger.warning("%s", f"[WARNING] Could not query prediction summary: {e}")
         return None
 
 
@@ -3032,7 +3111,7 @@ def save_hyperparameters(
     
     Args:
         ticker (str): Stock ticker symbol
-        model_type (str): Model type ('rf', 'xgb', 'lstm', 'tcn')
+        model_type (str): Model type ('rf', 'xgb', 'lstm', 'tcn', 'ridge', 'svr')
         hyperparameters (dict): Best hyperparameters as dictionary
         num_trials (int, optional): Number of trials in tuning session
         best_score (float, optional): Best validation score achieved
@@ -3062,8 +3141,10 @@ def save_hyperparameters(
     # Normalize model_type to lowercase to match DB enum
     model_type = model_type.lower()
     
-    if model_type not in ('rf', 'xgb', 'lstm', 'tcn', 'ridge', 'svr'):
-        raise ValueError(f"Invalid model_type: {model_type}. Must be one of: rf, xgb, lstm, tcn, ridge, svr")
+    if model_type not in VALID_MODEL_TYPES:
+        raise ValueError(
+            f"Invalid model_type: {model_type}. Must be one of: {', '.join(VALID_MODEL_TYPES)}"
+        )
     
     if not hyperparameters:
         raise ValueError("Hyperparameters dictionary cannot be empty")
@@ -3117,12 +3198,15 @@ def save_hyperparameters(
                 'is_constrained': is_constrained
             })
         
-        print(f"[DB] Saved {model_type.upper()} hyperparameters for {ticker}")
+        logger.info("[DB] Saved %s hyperparameters for %s", model_type.upper(), ticker)
         return True
     
     except Exception as e:
-        print(f"[WARNING] Could not save hyperparameters: {e}")
-        return False
+        message = _format_hp_storage_error("save", ticker, model_type, e)
+        logger.error(message, exc_info=True)
+        raise HyperparameterStorageError(
+            message, ticker=ticker, model_type=model_type, cause=e
+        ) from e
 
 
 def load_hyperparameters(
@@ -3137,7 +3221,7 @@ def load_hyperparameters(
     
     Args:
         ticker (str): Stock ticker symbol
-        model_type (str): Model type ('rf', 'xgb', 'lstm', 'tcn')
+        model_type (str): Model type ('rf', 'xgb', 'lstm', 'tcn', 'ridge', 'svr')
         max_age_days (int): Maximum age of cached HPs in days (None = no limit)
         feature_list (list, optional): Current feature list for validation
         require_same_features (bool): If True, only return if feature hash matches
@@ -3158,17 +3242,33 @@ def load_hyperparameters(
     # Normalize model_type to lowercase to match DB enum
     model_type = model_type.lower()
     
+    if model_type not in VALID_MODEL_TYPES:
+        logger.warning(
+            "load_hyperparameters called with unsupported model_type=%r for ticker=%r "
+            "(valid: %s)",
+            model_type,
+            ticker,
+            ", ".join(VALID_MODEL_TYPES),
+        )
+        return None
+
     try:
         db_host, db_user, db_pass, db_name = fetch_secrets.secret_import()
     except Exception as e:
-        print(f"[WARNING] Could not fetch secrets: {e}")
-        return None
+        message = f"Could not fetch secrets while loading hyperparameters for {ticker}/{model_type}: {e}"
+        logger.error(message, exc_info=True)
+        raise HyperparameterStorageError(
+            message, ticker=ticker, model_type=model_type, cause=e
+        ) from e
     
     try:
         db_con = db_connectors.pandas_mysql_connector(db_host, db_user, db_pass, db_name)
     except Exception as e:
-        print(f"[WARNING] Could not connect to database: {e}")
-        return None
+        message = f"Could not connect to database while loading hyperparameters for {ticker}/{model_type}: {e}"
+        logger.error(message, exc_info=True)
+        raise HyperparameterStorageError(
+            message, ticker=ticker, model_type=model_type, cause=e
+        ) from e
     
     try:
         query = """
@@ -3183,6 +3283,11 @@ def load_hyperparameters(
         result = pd.read_sql(query, db_con, params=params)
         
         if result.empty:
+            logger.debug(
+                "[CACHE] No valid hyperparameters for %s/%s",
+                ticker,
+                model_type.upper(),
+            )
             return None
         
         row = result.iloc[0]
@@ -3194,7 +3299,12 @@ def load_hyperparameters(
                 tuning_date = datetime.fromisoformat(tuning_date)
             age = datetime.now() - tuning_date
             if age.days > max_age_days:
-                print(f"[CACHE] {model_type.upper()} HPs for {ticker} expired ({age.days} days old)")
+                logger.info(
+                    "[CACHE] %s HPs for %s expired (%s days old)",
+                    model_type.upper(),
+                    ticker,
+                    age.days,
+                )
                 return None
         
         # Check feature hash if required
@@ -3202,7 +3312,11 @@ def load_hyperparameters(
             feature_str = ','.join(sorted(str(f) for f in feature_list))
             current_hash = hashlib.sha256(feature_str.encode()).hexdigest()[:64]
             if row['feature_hash'] != current_hash:
-                print(f"[CACHE] {model_type.upper()} HPs for {ticker} have different features")
+                logger.info(
+                    "[CACHE] %s HPs for %s have different features",
+                    model_type.upper(),
+                    ticker,
+                )
                 return None
         
         # Parse and return hyperparameters
@@ -3211,14 +3325,24 @@ def load_hyperparameters(
         
         mse_str = f"{row['val_mse']:.4f}" if row['val_mse'] is not None else "N/A"
         r2_str = f"{row['val_r2']:.4f}" if row['val_r2'] is not None else "N/A"
-        print(f"[CACHE] Loaded {model_type.upper()} hyperparameters for {ticker} "
-              f"(MSE: {mse_str}, R2: {r2_str})")
+        logger.info(
+            "[CACHE] Loaded %s hyperparameters for %s (MSE: %s, R2: %s)",
+            model_type.upper(),
+            ticker,
+            mse_str,
+            r2_str,
+        )
         
         return hyperparameters
     
+    except HyperparameterStorageError:
+        raise
     except Exception as e:
-        print(f"[WARNING] Could not load hyperparameters: {e}")
-        return None
+        message = _format_hp_storage_error("load", ticker, model_type, e)
+        logger.error(message, exc_info=True)
+        raise HyperparameterStorageError(
+            message, ticker=ticker, model_type=model_type, cause=e
+        ) from e
 
 
 def get_hyperparameter_cache_rows(ticker, model_types=None, valid_only=True):
@@ -3235,13 +3359,13 @@ def get_hyperparameter_cache_rows(ticker, model_types=None, valid_only=True):
     try:
         db_host, db_user, db_pass, db_name = fetch_secrets.secret_import()
     except Exception as e:
-        print(f"[WARNING] Could not fetch secrets: {e}")
+        logger.warning("%s", f"[WARNING] Could not fetch secrets: {e}")
         return []
 
     try:
         db_con = db_connectors.pandas_mysql_connector(db_host, db_user, db_pass, db_name)
     except Exception as e:
-        print(f"[WARNING] Could not connect to database: {e}")
+        logger.warning("%s", f"[WARNING] Could not connect to database: {e}")
         return []
 
     try:
@@ -3274,7 +3398,7 @@ def get_hyperparameter_cache_rows(ticker, model_types=None, valid_only=True):
         return cache_rows
 
     except Exception as e:
-        print(f"[WARNING] Could not load hyperparameter cache rows: {e}")
+        logger.warning("%s", f"[WARNING] Could not load hyperparameter cache rows: {e}")
         return []
 
 
@@ -3295,7 +3419,7 @@ def invalidate_hyperparameters(ticker=None, model_type=None):
         db_host, db_user, db_pass, db_name = fetch_secrets.secret_import()
         db_con = db_connectors.pandas_mysql_connector(db_host, db_user, db_pass, db_name)
     except Exception as e:
-        print(f"[WARNING] Could not connect to database: {e}")
+        logger.error("Could not connect to database while invalidating hyperparameters: %s", e, exc_info=True)
         return 0
     
     try:
@@ -3314,11 +3438,11 @@ def invalidate_hyperparameters(ticker=None, model_type=None):
             result = conn.execute(text(query), params)
             count = result.rowcount
         
-        print(f"[DB] Invalidated {count} hyperparameter cache entries")
+        logger.info("[DB] Invalidated %s hyperparameter cache entries", count)
         return count
     
     except Exception as e:
-        print(f"[WARNING] Could not invalidate hyperparameters: {e}")
+        logger.error("Could not invalidate hyperparameters: %s", e, exc_info=True)
         return 0
 
 
@@ -3382,19 +3506,19 @@ def cleanup_tuning_directory(tuning_dir="tuning_dir", keep_tickers=None, dry_run
             size_mb = size_bytes / (1024 * 1024)
             
             if dry_run:
-                print(f"[DRY RUN] Would delete: {item} ({size_mb:.1f} MB)")
+                logger.info("%s", f"[DRY RUN] Would delete: {item} ({size_mb:.1f} MB)")
                 summary["freed_mb"] += size_mb
                 summary["deleted"] += 1
                 summary["deleted_dirs"].append(item)
             else:
                 try:
                     shutil.rmtree(item_path)
-                    print(f"[CLEANUP] Deleted: {item} ({size_mb:.1f} MB)")
+                    logger.info("%s", f"[CLEANUP] Deleted: {item} ({size_mb:.1f} MB)")
                     summary["freed_mb"] += size_mb
                     summary["deleted"] += 1
                     summary["deleted_dirs"].append(item)
                 except (OSError, PermissionError) as e:
-                    print(f"[WARNING] Could not delete {item}: {e}")
+                    logger.warning("%s", f"[WARNING] Could not delete {item}: {e}")
         
         return summary
     
@@ -3509,10 +3633,10 @@ def export_stock_beta_data(beta_df):
             })
         
         export_df.to_sql(name="stock_beta_data", con=engine, index=False, if_exists="append")
-        print(f"✓ Exported {len(export_df)} beta records for {ticker} vs {index_code}")
+        logger.info("%s", f"✓ Exported {len(export_df)} beta records for {ticker} vs {index_code}")
         
     except Exception as e:
-        print(f"❌ Error exporting beta data: {e}")
+        logger.info("%s", f"❌ Error exporting beta data: {e}")
     finally:
         engine.dispose()
 
@@ -3558,7 +3682,7 @@ def import_stock_beta_data(ticker: str, index_code: str = None, amount: int = 1)
             df = pd.read_sql(query, engine, params=(ticker,))
         return df
     except Exception as e:
-        print(f"Error importing beta data for {ticker}: {e}")
+        logger.info("%s", f"Error importing beta data for {ticker}: {e}")
         return pd.DataFrame()
     finally:
         engine.dispose()
@@ -3586,7 +3710,7 @@ def get_available_beta_indices(ticker: str = None) -> list:
             df = pd.read_sql(query, engine)
         return df['index_code'].tolist() if not df.empty else []
     except Exception as e:
-        print(f"Error getting beta indices: {e}")
+        logger.info("%s", f"Error getting beta indices: {e}")
         return []
     finally:
         engine.dispose()
@@ -3596,11 +3720,13 @@ def get_available_beta_indices(ticker: str = None) -> list:
 if __name__ == "__main__":
     TICKER = "PLTR"
     report = diagnose_stock_pipeline(TICKER)
-    print(f"Data availability report for {TICKER}:")
+    logger.info("%s", f"Data availability report for {TICKER}:")
     for table, info in report["tables"].items():
-        print(f"  {table}: {info['rows']} rows, date range: {info['min_date']} to {info['max_date']}")
+        logger.info("%s", f"  {table}: {info['rows']} rows, date range: {info['min_date']} to {info['max_date']}")
 
     if does_stock_exists_stock_price_data(TICKER) is False:
-        print("Stock does not exist")
+        logger.info("%s", "Stock does not exist")
     elif does_stock_exists_stock_price_data(TICKER) is True:
-        print("Stock exists")
+        logger.info("%s", "Stock exists")
+
+logger = logging.getLogger(__name__)

@@ -255,14 +255,14 @@ class TestStockDataOrchestratorDatabaseStartup(unittest.TestCase):
         orchestrator.db_con = None
         return orchestrator
 
-    @patch("builtins.print")
+    @patch("stock_orchestrator.logger")
     @patch("stock_orchestrator.db_connectors.pandas_mysql_connector")
     @patch("stock_orchestrator.fetch_secrets.secret_import")
     def test_connect_database_success_probes_before_reporting_success(
         self,
         mock_secret_import,
         mock_db_connector,
-        mock_print,
+        mock_logger,
     ):
         orchestrator = self._make_orchestrator()
         orchestrator._probe_database_connection = Mock()
@@ -275,16 +275,21 @@ class TestStockDataOrchestratorDatabaseStartup(unittest.TestCase):
 
         self.assertIs(orchestrator.db_con, fake_engine)
         orchestrator._probe_database_connection.assert_called_once_with(fake_engine)
-        mock_print.assert_any_call("✓ Database connection established")
+        info_messages = [
+            args[1] if len(args) > 1 else args[0]
+            for args, _ in mock_logger.info.call_args_list
+            if args
+        ]
+        self.assertTrue(any("✓ Database connection established" in str(msg) for msg in info_messages))
 
-    @patch("builtins.print")
+    @patch("stock_orchestrator.logger")
     @patch("stock_orchestrator.db_connectors.pandas_mysql_connector")
     @patch("stock_orchestrator.fetch_secrets.secret_import")
     def test_connect_database_prints_actionable_hint_for_host_local_db_hostname(
         self,
         mock_secret_import,
         mock_db_connector,
-        mock_print,
+        mock_logger,
     ):
         orchestrator = self._make_orchestrator()
 
@@ -295,18 +300,25 @@ class TestStockDataOrchestratorDatabaseStartup(unittest.TestCase):
             orchestrator._connect_database()
 
         self.assertIsNone(orchestrator.db_con)
-        print_messages = [args[0] for args, _ in mock_print.call_args_list if args]
-        self.assertTrue(any("Database connection failed" in msg for msg in print_messages))
-        self.assertTrue(any("DB_HOST=db resolves only inside docker compose networking" in msg for msg in print_messages))
+        log_messages = []
+        for method in (mock_logger.info, mock_logger.warning, mock_logger.error):
+            for args, _ in method.call_args_list:
+                if not args:
+                    continue
+                log_messages.append(args[1] if len(args) > 1 else args[0])
+        self.assertTrue(any("Database connection failed" in str(msg) for msg in log_messages))
+        self.assertTrue(
+            any("DB_HOST=db resolves only inside docker compose networking" in str(msg) for msg in log_messages)
+        )
 
-    @patch("builtins.print")
+    @patch("stock_orchestrator.logger")
     @patch("stock_orchestrator.db_connectors.pandas_mysql_connector")
     @patch("stock_orchestrator.fetch_secrets.secret_import")
     def test_connect_database_skips_host_local_hint_inside_container(
         self,
         mock_secret_import,
         mock_db_connector,
-        mock_print,
+        mock_logger,
     ):
         orchestrator = self._make_orchestrator()
 
@@ -317,9 +329,16 @@ class TestStockDataOrchestratorDatabaseStartup(unittest.TestCase):
             orchestrator._connect_database()
 
         self.assertIsNone(orchestrator.db_con)
-        print_messages = [args[0] for args, _ in mock_print.call_args_list if args]
-        self.assertTrue(any("Database connection failed" in msg for msg in print_messages))
-        self.assertFalse(any("DB_HOST=db resolves only inside docker compose networking" in msg for msg in print_messages))
+        log_messages = []
+        for method in (mock_logger.info, mock_logger.warning, mock_logger.error):
+            for args, _ in method.call_args_list:
+                if not args:
+                    continue
+                log_messages.append(args[1] if len(args) > 1 else args[0])
+        self.assertTrue(any("Database connection failed" in str(msg) for msg in log_messages))
+        self.assertFalse(
+            any("DB_HOST=db resolves only inside docker compose networking" in str(msg) for msg in log_messages)
+        )
 
     def test_build_db_connection_hint_reports_missing_env_values(self):
         orchestrator = self._make_orchestrator()

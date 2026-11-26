@@ -89,6 +89,8 @@ from ttm_financial_calculator import (
     get_financial_data_with_ttm_preference
 )
 
+
+logger = logging.getLogger(__name__)
 def import_tickers_from_csv(csv_file):
     """
     Imports stock symbols from a CSV file and returns a pandas DataFrame.
@@ -115,7 +117,7 @@ def import_tickers_from_csv(csv_file):
         my_path = os.path.abspath(__file__)
         path = os.path.dirname(my_path)
         import_location = os.path.join(path, csv_file)
-        print(import_location)
+        logger.info("%s", import_location)
         df = pd.read_csv(import_location)
 
         # Check if the 'Symbol' column exists in the DataFrame
@@ -345,8 +347,8 @@ def fetch_stock_price_data(stock_ticker="", start_date=(datetime.datetime.now() 
             stock_info_df,
             how="cross"
         )
-        # print("stock_price_data_df")
-        # print(stock_price_data_df)
+        # logger.info("%s", "stock_price_data_df")
+        # logger.info("%s", stock_price_data_df)
         return stock_price_data_df
 
     except KeyError as e:
@@ -601,7 +603,7 @@ def calculate_moving_averages(stock_price_data_df):
                      [f'ema_{p}' for p in periods if f'ema_{p}' in stock_price_data_df.columns]
         stock_price_data_df[ma_columns] = stock_price_data_df[ma_columns].shift(1)
         
-        print("Moving averages calculated successfully (periods: 5, 20, 40, 120, 200).")
+        logger.info("%s", "Moving averages calculated successfully (periods: 5, 20, 40, 120, 200).")
         return stock_price_data_df
 
     except KeyError as e:
@@ -650,7 +652,7 @@ def calculate_standard_diviation_value(stock_price_data_df):
         std_columns = [f'std_Div_{p}' for p in periods]
         stock_price_data_df[std_columns] = stock_price_data_df[std_columns].shift(1)
         
-        print(f"Standard deviation calculated successfully (periods: 5, 20, 40, 120, 200).")
+        logger.info("%s", f"Standard deviation calculated successfully (periods: 5, 20, 40, 120, 200).")
         return stock_price_data_df
 
     except KeyError as e:
@@ -695,7 +697,7 @@ def calculate_bollinger_bands(stock_price_data_df):
         bb_columns = [f'bollinger_Band_{p}_2STD' for p in periods]
         stock_price_data_df[bb_columns] = stock_price_data_df[bb_columns].shift(1)
         
-        print("Bollinger Bands calculated successfully (periods: 5, 20, 40, 120, 200).")
+        logger.info("%s", "Bollinger Bands calculated successfully (periods: 5, 20, 40, 120, 200).")
         return stock_price_data_df
 
     except KeyError as e:
@@ -758,12 +760,12 @@ def calculate_momentum(stock_price_data_df):
                     
             # Create print statement per 250 rows processed
             if i % 250 == 0:
-                print(f"Processed {i} rows, out of {len(stock_price_data_df)} rows.")
+                logger.info("%s", f"Processed {i} rows, out of {len(stock_price_data_df)} rows.")
         
         # Drop the temporary price_change column
         stock_price_data_df = stock_price_data_df.drop(columns=["price_change"])
         
-        print("Momentum calculated successfully.")
+        logger.info("%s", "Momentum calculated successfully.")
 
     except KeyError as e:
         raise KeyError("Could not calculate momentum from specified DataFrame.") from e
@@ -839,7 +841,7 @@ def calculate_and_export_beta(stock_ticker, stock_price_df=None,
                 amount=years * 252, stock_ticker=stock_ticker
             )
         except Exception as e:
-            print(f"   ⚠️  Cannot load price data for {stock_ticker}: {e}")
+            logger.warning("%s", f"   ⚠️  Cannot load price data for {stock_ticker}: {e}")
             return {}
     
     if stock_price_df.empty or 'close_Price' not in stock_price_df.columns:
@@ -884,10 +886,8 @@ def calculate_and_export_beta(stock_ticker, stock_price_df=None,
             )
 
             if date_col is None or "Close" not in idx_df.columns:
-                print(
-                    f"   ⚠️  Unexpected yfinance schema for index {yf_symbol}. "
-                    f"Columns: {list(idx_df.columns)}"
-                )
+                logger.warning("%s", f"   ⚠️  Unexpected yfinance schema for index {yf_symbol}. "
+                    f"Columns: {list(idx_df.columns)}")
                 continue
 
             idx_df = idx_df.rename(columns={
@@ -918,7 +918,7 @@ def calculate_and_export_beta(stock_ticker, stock_price_df=None,
                 import db_interactions
                 db_interactions.export_stock_beta_data(beta_df)
             except Exception as e:
-                print(f"   ⚠️  Could not export beta for {stock_ticker} vs {idx_code}: {e}")
+                logger.warning("%s", f"   ⚠️  Could not export beta for {stock_ticker} vs {idx_code}: {e}")
             
             # Store latest beta for return
             latest = beta_df.iloc[-1]
@@ -927,11 +927,11 @@ def calculate_and_export_beta(stock_ticker, stock_price_df=None,
                 results[idx_code] = float(beta_252)
                 
         except Exception as e:
-            print(f"   ⚠️  Beta calc failed for {stock_ticker} vs {idx_code}: {e}")
+            logger.warning("%s", f"   ⚠️  Beta calc failed for {stock_ticker} vs {idx_code}: {e}")
             continue
     
     if results:
-        print(f"   ✓ Beta calculated for {stock_ticker} vs {list(results.keys())}")
+        logger.info("%s", f"   ✓ Beta calculated for {stock_ticker} vs {list(results.keys())}")
     
     return results
 
@@ -973,7 +973,7 @@ def fetch_stock_financial_data(stock_symbol = ""):
         if stock_info is None or not stock_info.get("symbol"):
             raise KeyError(f"Could not fetch financial info for '{symbol}'")
         if stock_info.get("typeDisp", "Equity") != "Index":
-            print(f"length of income: {len(pd.DataFrame(stock_data.income_stmt).columns)}, length of balance: {len(pd.DataFrame(stock_data.balancesheet).columns)}, length of cashflow: {len(pd.DataFrame(stock_data.cashflow).columns)}")
+            logger.info("%s", f"length of income: {len(pd.DataFrame(stock_data.income_stmt).columns)}, length of balance: {len(pd.DataFrame(stock_data.balancesheet).columns)}, length of cashflow: {len(pd.DataFrame(stock_data.cashflow).columns)}")
             income_stmt = stock_data.income_stmt
             income_stmt_df = pd.DataFrame(income_stmt)
             if len(pd.DataFrame(stock_data.income_stmt).columns) > len(pd.DataFrame(stock_data.balancesheet).columns):
@@ -1526,7 +1526,7 @@ def combine_stock_data(stock_price_data_df, full_stock_financial_data_df):
         for year in range(len(full_stock_financial_data_df["date"])):
             combined_stock_data_df.loc[combined_stock_data_df["date"] >= full_stock_financial_data_df.iloc[year]["date"], column_names] = full_stock_financial_data_df.iloc[year].values[2:]
 
-        print("Stock data and financial stock data combined successfully.")
+        logger.info("%s", "Stock data and financial stock data combined successfully.")
         return combined_stock_data_df
 
     except ValueError as e:
@@ -1566,7 +1566,7 @@ def calculate_ratios(combined_stock_data_df, stock_symbol=None, prefer_ttm=True)
         if 'ticker' in combined_stock_data_df.columns:
             stock_symbol = combined_stock_data_df['ticker'].iloc[0]
         else:
-            print("⚠️ No stock symbol provided, falling back to annual ratio calculation")
+            logger.warning("%s", "⚠️ No stock symbol provided, falling back to annual ratio calculation")
             prefer_ttm = False
     
     if prefer_ttm and stock_symbol:
@@ -1577,16 +1577,16 @@ def calculate_ratios(combined_stock_data_df, stock_symbol=None, prefer_ttm=True)
                 symbol=stock_symbol,
                 prefer_ttm=True
             )
-            print(f"Ratios calculated using {result['ratio_data_source'].iloc[0]} data for {stock_symbol}")
+            logger.info("%s", f"Ratios calculated using {result['ratio_data_source'].iloc[0]} data for {stock_symbol}")
             return result
             
         except Exception as e:
-            print(f"⚠️ TTM calculation failed for {stock_symbol}, falling back to annual: {e}")
+            logger.warning("%s", f"⚠️ TTM calculation failed for {stock_symbol}, falling back to annual: {e}")
 
     # Fallback to original annual-based calculation
     try:
         combined_stock_data_df = calculate_available_annual_ratios(combined_stock_data_df)
-        print("Ratios have been calculated successfully using annual data, and added to the dataframe.")
+        logger.info("%s", "Ratios have been calculated successfully using annual data, and added to the dataframe.")
         
         # Add source tracking for consistency
         combined_stock_data_df['ratio_data_source'] = 'annual'
@@ -1656,7 +1656,7 @@ def export_to_excel(dataframes, excel_file):
 
         # Save the Excel file
         writer.close()
-        print("Dataframes have been successfully exported as xlsx file.")
+        logger.info("%s", "Dataframes have been successfully exported as xlsx file.")
 
 
     except ValueError as e:
@@ -1764,20 +1764,20 @@ if __name__ == "__main__":
     
     # Filter out blacklisted tickers
     stock_tickers_list = blacklist.filter_tickers(stock_tickers_list)
-    print(f"Processing {len(stock_tickers_list)} tickers after filtering blacklist")
+    logger.info("%s", f"Processing {len(stock_tickers_list)} tickers after filtering blacklist")
 
     # Process stock info data
     for ticker in stock_tickers_list:
         try:
             if db_interactions.does_stock_exists_stock_info_data(ticker) is False:
-                print(f"Fetching stock info data for {ticker}")
+                logger.info("%s", f"Fetching stock info data for {ticker}")
                 stock_info_data_df = fetch_stock_standard_data(ticker)
                 db_interactions.export_stock_info_data(stock_info_data_df)
-                print(f"✓ Stock info data exported for {ticker}")
+                logger.info("%s", f"✓ Stock info data exported for {ticker}")
             else:
-                print(f"Stock info data already exists for {ticker}")
+                logger.info("%s", f"Stock info data already exists for {ticker}")
         except Exception as e:
-            print(f"❌ Error processing stock info for {ticker}: {e}")
+            logger.info("%s", f"❌ Error processing stock info for {ticker}: {e}")
             if "No data found" in str(e) or "delisted" in str(e).lower():
                 blacklist.add_ticker(ticker, f"Stock info error: {e}")
             continue
@@ -1787,21 +1787,21 @@ if __name__ == "__main__":
     ticker_list = blacklist.filter_tickers(ticker_list)
     
     for ticker in ticker_list:
-        print(f"\n{'='*60}")
-        print(f"Processing: {ticker}")
-        print('='*60)
+        logger.info("%s", f"\n{'='*60}")
+        logger.info("%s", f"Processing: {ticker}")
+        logger.info("%s", '='*60)
         
         try:
             stock_info = yf.Ticker(ticker).info
             is_index = stock_info.get("typeDisp") == "Index"
         except Exception as e:
-            print(f"⚠️  Could not get stock info for {ticker}, assuming not an index: {e}")
+            logger.warning("%s", f"⚠️  Could not get stock info for {ticker}, assuming not an index: {e}")
             is_index = str(ticker).startswith('^') if isinstance(ticker, str) else False
         
         # Process price data
         try:
             if db_interactions.does_stock_exists_stock_price_data(ticker) is False:
-                print("Stock price data does not exist - fetching new data")
+                logger.info("%s", "Stock price data does not exist - fetching new data")
                 stock_price_data_df = fetch_stock_price_data(ticker)
                 stock_price_data_df = calculate_period_returns(stock_price_data_df)
                 stock_price_data_df = add_technical_indicators(stock_price_data_df)
@@ -1822,11 +1822,11 @@ if __name__ == "__main__":
                 
                 if not stock_price_data_df.empty:
                     db_interactions.export_stock_price_data(stock_price_data_df)
-                    print(f"✓ Exported {len(stock_price_data_df)} price records")
+                    logger.info("%s", f"✓ Exported {len(stock_price_data_df)} price records")
                 else:
-                    print("⚠️  No valid price data to export")
+                    logger.warning("%s", "⚠️  No valid price data to export")
             else:
-                print("Checking for new price data...")
+                logger.info("%s", "Checking for new price data...")
                 stock_price_data_df = db_interactions.import_stock_price_data(stock_ticker=ticker)
                 last_db_date = stock_price_data_df.iloc[0]["date"]
                 
@@ -1837,10 +1837,10 @@ if __name__ == "__main__":
                 
                 from market_hours_utils import should_fetch_new_data
                 should_fetch, new_date, reason = should_fetch_new_data(last_db_date, ticker)
-                print(f"  {reason}")
+                logger.info("%s", f"  {reason}")
                 
                 if should_fetch:
-                    print(f"Fetching new data from {new_date}")
+                    logger.info("%s", f"Fetching new data from {new_date}")
                     stock_price_data_df = db_interactions.import_stock_price_data(amount=252*5+1, stock_ticker=ticker)
                     stock_price_data_df["date"] = pd.to_datetime(stock_price_data_df["date"])
                     new_stock_price_data_df = fetch_stock_price_data(ticker, new_date)
@@ -1867,32 +1867,32 @@ if __name__ == "__main__":
                         
                         if not stock_price_data_df.empty:
                             db_interactions.export_stock_price_data(stock_price_data_df)
-                            print(f"✓ Exported {len(stock_price_data_df)} new price records")
+                            logger.info("%s", f"✓ Exported {len(stock_price_data_df)} new price records")
                     else:
-                        print("No new data available")
+                        logger.info("%s", "No new data available")
         except ValueError as e:
             if "Columns must be same length" in str(e):
-                print(f"⚠️  Skipping {ticker}: Column length mismatch (likely index ticker with different structure)")
+                logger.warning("%s", f"⚠️  Skipping {ticker}: Column length mismatch (likely index ticker with different structure)")
             else:
-                print(f"❌ Error fetching price data for {ticker}: {e}")
+                logger.info("%s", f"❌ Error fetching price data for {ticker}: {e}")
         except Exception as e:
-            print(f"❌ Error processing price data for {ticker}: {e}")
+            logger.info("%s", f"❌ Error processing price data for {ticker}: {e}")
             continue
 
         # Skip financial and ratio data for index tickers
         if is_index:
-            print(f"Skipping financial/ratio data for index ticker {ticker}")
+            logger.info("%s", f"Skipping financial/ratio data for index ticker {ticker}")
             continue
 
         # Process financial data
         try:
             if db_interactions.does_stock_exists_stock_income_stmt_data(ticker) is False:
-                print("Financial data does not exist - fetching")
+                logger.info("%s", "Financial data does not exist - fetching")
                 full_stock_financial_data_df = fetch_stock_financial_data(ticker)
                 db_interactions.export_stock_financial_data(full_stock_financial_data_df)
-                print("✓ Financial data exported")
+                logger.info("%s", "✓ Financial data exported")
             else:
-                print("Checking for new financial data...")
+                logger.info("%s", "Checking for new financial data...")
                 full_stock_financial_data_df = db_interactions.import_stock_financial_data(stock_ticker=ticker)
                 db_date = full_stock_financial_data_df.iloc[0]["date"]
                 full_stock_financial_data_df = fetch_stock_financial_data(ticker)
@@ -1900,16 +1900,16 @@ if __name__ == "__main__":
                 if db_date != source_date:
                     full_stock_financial_data_df = full_stock_financial_data_df.loc[full_stock_financial_data_df["date"].dt.date > db_date]
                     db_interactions.export_stock_financial_data(full_stock_financial_data_df)
-                    print("✓ New financial data exported")
+                    logger.info("%s", "✓ New financial data exported")
                 else:
-                    print("Financial data is up to date")
+                    logger.info("%s", "Financial data is up to date")
         except Exception as e:
-            print(f"❌ Error processing financial data for {ticker}: {e}")
+            logger.info("%s", f"❌ Error processing financial data for {ticker}: {e}")
 
         # Process ratio data
         try:
             if db_interactions.does_stock_exists_stock_ratio_data(ticker) is False:
-                print("Ratio data does not exist - calculating")
+                logger.info("%s", "Ratio data does not exist - calculating")
                 TABEL_NAME = "stock_income_stmt_data"
                 quary = f"""SELECT COUNT(financial_Statement_Date) FROM {TABEL_NAME} WHERE ticker = '{ticker}'"""
                 entry_amount = pd.read_sql(sql=quary, con=db_con)
@@ -1925,13 +1925,13 @@ if __name__ == "__main__":
                 stock_ratio_data_df = stock_ratio_data_df.rename(columns={"P/S": "p_s", "P/E": "p_e", "P/B": "p_b", "P/FCF": "p_fcf"})
                 stock_ratio_data_df = drop_nan_values(stock_ratio_data_df)
                 db_interactions.export_stock_ratio_data(stock_ratio_data_df)
-                print("✓ Ratio data exported")
+                logger.info("%s", "✓ Ratio data exported")
             else:
-                print("Checking for new ratio data...")
+                logger.info("%s", "Checking for new ratio data...")
                 stock_ratio_data_df = db_interactions.import_stock_ratio_data(stock_ticker=ticker)
                 date = stock_ratio_data_df.iloc[0]["date"]
                 if str(date) != datetime.datetime.now().strftime("%Y-%m-%d"):
-                    print("Calculating new ratio data")
+                    logger.info("%s", "Calculating new ratio data")
                     full_stock_financial_data_df = db_interactions.import_stock_financial_data(amount=1, stock_ticker=ticker)
                     full_stock_financial_data_df = full_stock_financial_data_df.dropna(axis=1)
                     TABEL_NAME = "stock_price_data"
@@ -1943,17 +1943,17 @@ if __name__ == "__main__":
                     stock_ratio_data_df = stock_ratio_data_df.rename(columns={"P/S": "p_s", "P/E": "p_e", "P/B": "p_b", "P/FCF": "p_fcf"})
                     stock_ratio_data_df = drop_nan_values(stock_ratio_data_df)
                     db_interactions.export_stock_ratio_data(stock_ratio_data_df)
-                    print("✓ Ratio data exported")
+                    logger.info("%s", "✓ Ratio data exported")
                 else:
-                    print("Ratio data is up to date")
+                    logger.info("%s", "Ratio data is up to date")
         except Exception as e:
-            print(f"❌ Error processing ratio data for {ticker}: {e}")
+            logger.info("%s", f"❌ Error processing ratio data for {ticker}: {e}")
 
     # Calculate the execution time
     end_time = time.time()
     execution_time = end_time - start_time
-    print(f"\n{'='*60}")
-    print(f"Execution completed in {execution_time:.2f} seconds")
+    logger.info("%s", f"\n{'='*60}")
+    logger.info("%s", f"Execution completed in {execution_time:.2f} seconds")
     blacklisted_tickers = blacklist.get_blacklist()
-    print(f"Blacklisted tickers: {len(blacklisted_tickers)}")
-    print('='*60)
+    logger.info("%s", f"Blacklisted tickers: {len(blacklisted_tickers)}")
+    logger.info("%s", '='*60)

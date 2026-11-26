@@ -131,6 +131,31 @@ COUNTRY_RISK_FREE_RATES: Dict[str, Dict] = {
 COUNTRY_NAMES: List[str] = sorted(COUNTRY_RISK_FREE_RATES.keys())
 
 
+DEFAULT_CONCENTRATION_CAP: float = 0.25
+SMALL_UNIVERSE_WEIGHT_MULT: float = 1.6
+HARD_CONCENTRATION_CAP: float = 0.70
+
+
+def max_weight_for_universe(
+    n_assets: int,
+    default_cap: float = DEFAULT_CONCENTRATION_CAP,
+    small_universe_mult: float = SMALL_UNIVERSE_WEIGHT_MULT,
+    hard_cap: float = HARD_CONCENTRATION_CAP,
+) -> float:
+    """Single-name weight cap that still leaves a feasible frontier.
+
+    A hard 25% cap on 4 names forces 25/25/25/25. Raise the cap on small
+    universes so the optimizer can concentrate, but never above ``hard_cap``.
+    """
+    n = max(int(n_assets), 1)
+    equal_weight = 1.0 / n
+    adaptive = small_universe_mult / n
+    cap = min(hard_cap, max(float(default_cap), adaptive))
+    if cap <= equal_weight + 1e-12:
+        cap = min(hard_cap, equal_weight * small_universe_mult)
+    return float(cap)
+
+
 def get_risk_free_rate(country: str = None) -> float:
     """
     Get the risk-free rate for a given country.
@@ -158,7 +183,7 @@ class InvestorProfile:
     Attributes:
         risk_level: Risk tolerance level (LOW, MEDIUM, HIGH)
         investment_years: Investment horizon in years (1-10)
-        portfolio_size: Number of stocks in the portfolio (10-30)
+        portfolio_size: Number of stocks in the portfolio (2-30)
         industries: Optional list of industries to include (None = all)
         countries: Optional list of countries to include (None = all)
         excluded_tickers: Optional list of tickers to exclude from consideration
@@ -167,7 +192,7 @@ class InvestorProfile:
     
     Raises:
         ValueError: If investment_years not in range 1-10
-        ValueError: If portfolio_size not in range 10-30
+        ValueError: If portfolio_size not in range 2-30
     
     Example:
         >>> profile = InvestorProfile(
@@ -207,9 +232,9 @@ class InvestorProfile:
                 f"Investment years must be between 1 and 10, got {self.investment_years}"
             )
         
-        if not 10 <= self.portfolio_size <= 30:
+        if not 2 <= self.portfolio_size <= 30:
             raise ValueError(
-                f"Portfolio size must be between 10 and 30, got {self.portfolio_size}"
+                f"Portfolio size must be between 2 and 30, got {self.portfolio_size}"
             )
         
         if not isinstance(self.risk_level, RiskLevel):

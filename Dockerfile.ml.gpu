@@ -12,8 +12,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 COPY requirements_PY_3_12.txt requirements_PY_3_12_ml.txt ./
+# pytest is required for in-container unit tests. Install it explicitly so a
+# stale requirements copy cannot produce an image that fails `python -m pytest`.
 RUN python -m pip install --upgrade pip \
-    && python -m pip install --no-cache-dir --break-system-packages -r requirements_PY_3_12_ml.txt
+    && python -m pip install --no-cache-dir --break-system-packages -r requirements_PY_3_12_ml.txt \
+    && python -m pip install --no-cache-dir --break-system-packages "pytest>=8.0.0" \
+    && python -c "import pytest, sklearn, xgboost; print('ml-image-ok', pytest.__version__)"
 
 COPY . .
 

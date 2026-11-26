@@ -52,7 +52,7 @@ Hyperparameter Tuning:
 - **Random Forest**: Hyperband with up to 100 trials
   - n_estimators, max_depth, min_samples_split/leaf
   - max_features, bootstrap, max_samples
-  - Criterion (squared_error, absolute_error, friedman_mse)
+  - Criterion (squared_error, absolute_error)
 
 - **XGBoost**: Bayesian Optimization with up to 60 trials
   - n_estimators, max_depth, learning_rate
@@ -155,8 +155,9 @@ Notes:
 - Future predictions recalculate dynamic features day-by-day
 - Ensemble weights optimized on validation set performance
 """
-import os, shutil, time, io, sys
+import os, shutil, time, sys
 import datetime
+import logging
 import tempfile
 import warnings
 from typing import Any
@@ -226,15 +227,30 @@ from prediction_cache_contract import (
     raise_cache_invalidated_error,
 )
 from prediction_runtime_controls import (
+    apply_frozen_price_level_features,
+    apply_horizon_shrinkage,
     build_prediction_history_cache,
+    clip_compounded_path,
     clip_scaled_features,
     combine_flat_model_predictions,
+    historical_close_return_stats,
+    snapshot_frozen_price_level_features,
     stabilize_prediction,
     summarize_scaled_feature_drift,
 )
 
 
-CACHED_HP_LOAD_EXCEPTIONS = (ImportError,)
+try:
+    from db_interactions import HyperparameterStorageError
+except ImportError:  # pragma: no cover - allows isolated import of builders
+    class HyperparameterStorageError(RuntimeError):
+        """Fallback if db_interactions is unavailable at import time."""
+
+CACHED_HP_LOAD_EXCEPTIONS = (
+    ImportError,
+    KeyError,
+    HyperparameterStorageError,
+)
 CACHED_MODEL_RESTORE_EXCEPTIONS = (
     AttributeError,
     ImportError,
@@ -243,7 +259,13 @@ CACHED_MODEL_RESTORE_EXCEPTIONS = (
     TypeError,
     ValueError,
 )
-HYPERPARAMETER_SAVE_EXCEPTIONS = (ImportError, KeyError, ValueError)
+HYPERPARAMETER_SAVE_EXCEPTIONS = (
+    ImportError,
+    KeyError,
+    ValueError,
+    HyperparameterStorageError,
+    RuntimeError,
+)
 TUNER_CHECKPOINT_RESTORE_EXCEPTIONS = (
     OSError,
     RuntimeError,
@@ -251,9 +273,127 @@ TUNER_CHECKPOINT_RESTORE_EXCEPTIONS = (
     tf.errors.NotFoundError,
 )
 
-# Force UTF-8 logging globally
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="ignore")
-sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="ignore")
+logger = logging.getLogger(__name__)
+
+
+def _configure_utf8_stdio():
+    """Ask existing stdout/stderr to use UTF-8 without replacing the stream.
+
+    Never wrap ``sys.stdout`` / ``sys.stderr`` with ``TextIOWrapper`` — that
+    closes pytest's capture temp files (``ValueError: I/O operation on closed
+    file``). Also skip entirely when pytest is collecting or running tests.
+    ``reconfigure`` is only for interactive / Docker training consoles.
+    """
+    if "pytest" in sys.modules or os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="ignore")
+        except (OSError, ValueError, AttributeError):
+            continue
+
+
+_configure_utf8_stdio()
+
+
+def create_sklearn_tuner(
+    *,
+    hypermodel,
+    scoring,
+    cv,
+    directory,
+    project_name,
+    overwrite,
+    max_trials,
+    oracle_type="bayesian",
+    seed=42,
+    num_initial_points=None,
+):
+    """Create a SklearnTuner with a version-safe keras-tuner oracle.
+
+    Centralizes oracle construction so RF/XGB/Ridge/SVR (and legacy SVM)
+    share one API surface. Raises RuntimeError with a clear message if the
+    installed keras-tuner build is missing the expected Oracle classes
+    (the historical failure mode was ``kt.oracles.BayesianOptimization``).
+
+    Args:
+        hypermodel: Callable or HyperModel used by SklearnTuner.
+        scoring: sklearn scorer (e.g. neg MSE).
+        cv: Cross-validation splitter (typically PredefinedSplit).
+        directory: Root tuning directory.
+        project_name: Project folder name under directory.
+        overwrite: Whether to overwrite an existing project.
+        max_trials: Trial budget (also used as Hyperband max_epochs).
+        oracle_type: ``"bayesian"`` or ``"hyperband"``.
+        seed: Random seed for the oracle.
+        num_initial_points: Optional Bayesian initial random points.
+            Defaults to ``min(5, max_trials // 3)`` when max_trials >= 3.
+
+    Returns:
+        Configured ``SklearnTuner`` instance.
+    """
+    kt_version = getattr(kt, "__version__", "unknown")
+
+    if not hasattr(kt, "oracles"):
+        raise RuntimeError(
+            "keras_tuner.oracles is missing. Check the keras-tuner installation "
+            f"(got version {kt_version})."
+        )
+
+    oracle_type = (oracle_type or "bayesian").strip().lower()
+    if oracle_type == "hyperband":
+        if not hasattr(kt.oracles, "HyperbandOracle"):
+            raise RuntimeError(
+                "kt.oracles.HyperbandOracle is missing. "
+                f"keras-tuner {kt_version} may be incompatible with this project."
+            )
+        oracle = kt.oracles.HyperbandOracle(
+            objective=kt.Objective("score", "min"),
+            max_epochs=max_trials,
+            factor=3,
+            seed=seed,
+        )
+    elif oracle_type in ("bayesian", "bayesianoptimization"):
+        if not hasattr(kt.oracles, "BayesianOptimizationOracle"):
+            raise RuntimeError(
+                "kt.oracles.BayesianOptimizationOracle is missing "
+                "(note: kt.oracles.BayesianOptimization does not exist). "
+                f"keras-tuner version: {kt_version}"
+            )
+        oracle_kwargs = {
+            "objective": kt.Objective("score", "min"),
+            "max_trials": max_trials,
+            "seed": seed,
+        }
+        if num_initial_points is not None:
+            oracle_kwargs["num_initial_points"] = num_initial_points
+        elif max_trials >= 3:
+            oracle_kwargs["num_initial_points"] = min(5, max(1, max_trials // 3))
+        oracle = kt.oracles.BayesianOptimizationOracle(**oracle_kwargs)
+    else:
+        raise ValueError(
+            f"Unknown oracle_type={oracle_type!r}; expected 'bayesian' or 'hyperband'"
+        )
+
+    logger.debug(
+        "Creating SklearnTuner project=%s oracle=%s max_trials=%s overwrite=%s",
+        project_name,
+        oracle_type,
+        max_trials,
+        overwrite,
+    )
+    return Sklearn(
+        oracle=oracle,
+        hypermodel=hypermodel,
+        scoring=scoring,
+        cv=cv,
+        directory=directory,
+        project_name=project_name,
+        overwrite=overwrite,
+    )
 
 
 def _coerce_hparam_choice(value, allowed_values, default):
@@ -318,10 +458,8 @@ def _restore_or_refit_sequence_tuner_model(
     try:
         best_models = tuner.get_best_models(num_models=1) if hasattr(tuner, 'get_best_models') else []
     except TUNER_CHECKPOINT_RESTORE_EXCEPTIONS as restore_error:
-        print(
-            f"[WARN] Failed to restore best {model_label} model from tuner checkpoint, "
-            f"rebuilding from best hyperparameters: {restore_error}"
-        )
+        logger.warning("%s", f"[WARN] Failed to restore best {model_label} model from tuner checkpoint, "
+            f"rebuilding from best hyperparameters: {restore_error}")
         best_models = []
 
     if best_models:
@@ -339,7 +477,7 @@ def _restore_or_refit_sequence_tuner_model(
         epochs=epochs,
         verbose=0,
     )
-    print(f"[OK] Rebuilt and fit {model_label} model from best hyperparameters")
+    logger.info("%s", f"[OK] Rebuilt and fit {model_label} model from best hyperparameters")
     return best_model
 
 
@@ -350,10 +488,26 @@ def _fit_svr_without_convergence_warnings(model, x_values, y_values):
     return model
 
 
-def _run_svr_tuning_search_without_convergence_warnings(tuner, x_values, y_values):
+def _run_sklearn_tuner_search(tuner, x_values, y_values):
+    """Run SklearnTuner.search while filtering known-noisy sklearn warnings.
+
+    Bayesian oracles fit an internal GaussianProcessRegressor that often emits
+    lbfgs ConvergenceWarning. RF trials may still replay cached
+    ``friedman_mse`` values from older tuning dirs; those map 1:1 to
+    ``squared_error`` and only produce FutureWarning noise.
+    """
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", category=ConvergenceWarning)
+        warnings.filterwarnings(
+            "ignore",
+            message=r'Value `"friedman_mse"` for `criterion` is deprecated',
+            category=FutureWarning,
+        )
         tuner.search(x_values, y_values)
+
+
+def _run_svr_tuning_search_without_convergence_warnings(tuner, x_values, y_values):
+    _run_sklearn_tuner_search(tuner, x_values, y_values)
 
 
 def _alignment_start_from_sequence_predictions(target_values, sequence_predictions, split_label):
@@ -419,8 +573,8 @@ def build_random_forest_model(hp, constrain_for_overfitting=False):
         min_samples_split=min_samples_split_value,
         min_samples_leaf=min_samples_leaf_value,
         criterion=_coerce_hparam_choice(
-            hp.Choice('criterion', ['squared_error', 'absolute_error', 'friedman_mse']),
-            ['squared_error', 'absolute_error', 'friedman_mse'],
+            hp.Choice('criterion', ['squared_error', 'absolute_error']),
+            ['squared_error', 'absolute_error'],
             'squared_error',
         ),
         bootstrap=bootstrap,
@@ -481,10 +635,10 @@ def tune_random_forest_model(stock_symbol, x_training_dataset_df, y_training_dat
                     missing_model_types=['rf'],
                     message=f"Cached RF hyperparameters are unavailable for {stock_symbol}: {e}",
                 ) from e
-            print(f"[CACHE] Could not load cached HP: {e}, proceeding with tuning")
+            logger.error("[CACHE] Could not load cached HP: %s — proceeding with tuning", e, exc_info=True)
 
         if cached_hp:
-            print(f"[CACHE] Using cached RF hyperparameters for {stock_symbol}")
+            logger.info("[CACHE] Using cached RF hyperparameters for %s", stock_symbol)
             try:
                 best_rf_model = build_cached_random_forest_model(cached_hp)
                 best_rf_model.fit(x_train, y_train)
@@ -498,7 +652,7 @@ def tune_random_forest_model(stock_symbol, x_training_dataset_df, y_training_dat
                         e,
                         invalidator=invalidate_hyperparameter_cache,
                     )
-                print(f"[CACHE] Could not restore cached RF HP: {e}, proceeding with tuning")
+                logger.info("%s", f"[CACHE] Could not restore cached RF HP: {e}, proceeding with tuning")
 
     if require_cached_hp:
         raise PredictionTrainingRequiredError(
@@ -520,25 +674,25 @@ def tune_random_forest_model(stock_symbol, x_training_dataset_df, y_training_dat
     if os.path.exists(legacy_path):
         try:
             shutil.rmtree(legacy_path)
-            print(f"[CLEANUP] Deleted legacy tuning directory: {legacy_path}")
+            logger.info("[CLEANUP] Deleted legacy tuning directory: %s", legacy_path)
         except (OSError, PermissionError) as e:
-            print(f"[WARN] Could not delete legacy tuning directory: {e}")
+            logger.warning("Could not delete legacy tuning directory: %s", e)
 
     # Determine overwrite: if stale/incomplete directory exists (no oracle.json), clean it
     overwrite_val = True
     if os.path.exists(project_path):
         oracle_path = os.path.join(project_path, "oracle.json")
         if os.path.exists(oracle_path):
-            print(f"[RESUME] Found existing RF tuning at {project_path}. Continuing...")
+            logger.info("[RESUME] Found existing RF tuning at %s. Continuing...", project_path)
             overwrite_val = False
         else:
-            print("[WARN] Found incomplete RF tuning directory (no oracle.json). Starting fresh...")
+            logger.warning("Found incomplete RF tuning directory (no oracle.json). Starting fresh...")
             try:
                 shutil.rmtree(project_path)
             except (OSError, PermissionError) as e:
-                print(f"[WARN] Could not delete incomplete tuning directory: {e}")
+                logger.warning("%s", f"[WARN] Could not delete incomplete tuning directory: {e}")
     else:
-        print(f"[NEW] Starting new RF tuning for {stock_symbol}")
+        logger.info("[NEW] Starting new RF tuning for %s", stock_symbol)
 
     # Combine train and validation for fitting, but track validation score separately
     # This allows the tuner to use train+val for CV while we manually evaluate on validation
@@ -563,24 +717,21 @@ def tune_random_forest_model(stock_symbol, x_training_dataset_df, y_training_dat
         return build_random_forest_model(hp, constrain_for_overfitting=constrain_for_overfitting)
 
     # Create tuner with PredefinedSplit (uses validation set for scoring)
-    tuner = Sklearn(
-        oracle=kt.oracles.HyperbandOracle(
-            objective=kt.Objective('score', 'min'),
-            max_epochs=max_trials,
-            factor=3,
-            seed=42
-        ),
+    tuner = create_sklearn_tuner(
         hypermodel=build_rf_wrapper,
         scoring=mse_scorer,
-        cv=ps,  # Use predefined split to ensure validation set is used
+        cv=ps,
         directory=temp_dir,
         project_name=project_name_val,
-        overwrite=overwrite_val
+        overwrite=overwrite_val,
+        max_trials=max_trials,
+        oracle_type="hyperband",
+        seed=42,
     )
 
     # Search for best hyperparameters using train+val with predefined split
-    print(f"[SEARCH] Starting Random Forest hyperparameter tuning for {stock_symbol}...")
-    tuner.search(x_combined, y_combined)
+    logger.info("[SEARCH] Starting Random Forest hyperparameter tuning for %s...", stock_symbol)
+    _run_sklearn_tuner_search(tuner, x_combined, y_combined)
 
     # Get best hyperparameters
     best_hp = tuner.get_best_hyperparameters(num_trials=1)[0]
@@ -590,22 +741,22 @@ def tune_random_forest_model(stock_symbol, x_training_dataset_df, y_training_dat
     best_rf_model.fit(x_train, y_train)
 
     # Print best hyperparameters
-    print("\n[RF] Best Random Forest hyperparameters found:")
+    logger.info("%s", "\n[RF] Best Random Forest hyperparameters found:")
     for param, value in best_hp.values.items():
-        print(f"  - {param}: {value}")
+        logger.info("%s", f"  - {param}: {value}")
 
     # Feature importance logging
     importances = best_rf_model.feature_importances_
     feature_names = x_training_dataset_df.columns
 
-    print("\n[DATA] Top 10 Feature Importances:")
+    logger.info("%s", "\n[DATA] Top 10 Feature Importances:")
     feature_importance_df = pd.DataFrame({
         'feature': feature_names,
         'importance': importances
     }).sort_values('importance', ascending=False)
 
     for _, row in feature_importance_df.head(10).iterrows():
-        print(f"  - {row['feature']}: {row['importance']:.4f}")
+        logger.info("%s", f"  - {row['feature']}: {row['importance']:.4f}")
 
     # Save hyperparameters to database for future use
     tuning_time = time_module.time() - tuning_start_time
@@ -635,15 +786,15 @@ def tune_random_forest_model(stock_symbol, x_training_dataset_df, y_training_dat
             is_constrained=constrain_for_overfitting
         )
     except HYPERPARAMETER_SAVE_EXCEPTIONS as e:
-        print(f"[WARNING] Could not save RF hyperparameters to DB: {e}")
+        logger.error("Could not save RF hyperparameters to DB: %s", e, exc_info=True)
 
     # Cleanup tuning directory to save disk space
     if cleanup_after_tuning:
         try:
             shutil.rmtree(project_path)
-            print(f"[CLEANUP] Deleted tuning directory: {project_path}")
+            logger.info("[CLEANUP] Deleted tuning directory: %s", project_path)
         except (OSError, PermissionError) as e:
-            print(f"[WARNING] Could not delete tuning directory: {e}")
+            logger.warning("Could not delete tuning directory: %s", e)
 
     return best_rf_model
 
@@ -770,10 +921,10 @@ def tune_xgboost_model(stock_symbol, x_training_dataset_df, y_training_dataset_d
                     missing_model_types=['xgb'],
                     message=f"Cached XGB hyperparameters are unavailable for {stock_symbol}: {e}",
                 ) from e
-            print(f"[CACHE] Could not load cached HP: {e}, proceeding with tuning")
+            logger.error("[CACHE] Could not load cached HP: %s — proceeding with tuning", e, exc_info=True)
 
         if cached_hp:
-            print(f"[CACHE] Using cached XGBoost hyperparameters for {stock_symbol}")
+            logger.info("%s", f"[CACHE] Using cached XGBoost hyperparameters for {stock_symbol}")
             try:
                 best_xgb_model = build_cached_xgboost_model(cached_hp)
                 best_xgb_model.fit(x_train, y_train)
@@ -787,7 +938,7 @@ def tune_xgboost_model(stock_symbol, x_training_dataset_df, y_training_dataset_d
                         e,
                         invalidator=invalidate_hyperparameter_cache,
                     )
-                print(f"[CACHE] Could not restore cached XGB HP: {e}, proceeding with tuning")
+                logger.info("%s", f"[CACHE] Could not restore cached XGB HP: {e}, proceeding with tuning")
 
     if require_cached_hp:
         raise PredictionTrainingRequiredError(
@@ -809,25 +960,25 @@ def tune_xgboost_model(stock_symbol, x_training_dataset_df, y_training_dataset_d
     if os.path.exists(legacy_path):
         try:
             shutil.rmtree(legacy_path)
-            print(f"[CLEANUP] Deleted legacy tuning directory: {legacy_path}")
+            logger.info("[CLEANUP] Deleted legacy tuning directory: %s", legacy_path)
         except (OSError, PermissionError) as e:
-            print(f"[WARN] Could not delete legacy tuning directory: {e}")
+            logger.warning("Could not delete legacy tuning directory: %s", e)
 
     # Determine overwrite: if stale/incomplete directory exists (no oracle.json), clean it
     overwrite_val = True
     if os.path.exists(project_path):
         oracle_path = os.path.join(project_path, "oracle.json")
         if os.path.exists(oracle_path):
-            print(f"[RESUME] Found existing XGB tuning at {project_path}. Continuing...")
+            logger.info("[RESUME] Found existing XGB tuning at %s. Continuing...", project_path)
             overwrite_val = False
         else:
-            print("[WARN] Found incomplete XGB tuning directory (no oracle.json). Starting fresh...")
+            logger.warning("Found incomplete XGB tuning directory (no oracle.json). Starting fresh...")
             try:
                 shutil.rmtree(project_path)
             except (OSError, PermissionError) as e:
-                print(f"[WARN] Could not delete incomplete tuning directory: {e}")
+                logger.warning("%s", f"[WARN] Could not delete incomplete tuning directory: {e}")
     else:
-        print(f"[NEW] Starting new XGB tuning for {stock_symbol}")
+        logger.info("[NEW] Starting new XGB tuning for %s", stock_symbol)
 
     # Use PredefinedSplit for validation
     from sklearn.model_selection import PredefinedSplit
@@ -849,24 +1000,21 @@ def tune_xgboost_model(stock_symbol, x_training_dataset_df, y_training_dataset_d
         return build_xgboost_model(hp, constrain_for_overfitting=constrain_for_overfitting)
 
     # Create tuner with Bayesian Optimization
-    tuner = Sklearn(
-        oracle=kt.oracles.BayesianOptimizationOracle(
-            objective=kt.Objective('score', 'min'),
-            max_trials=max_trials,
-            num_initial_points=min(5, max_trials // 3),
-            seed=42
-        ),
+    tuner = create_sklearn_tuner(
         hypermodel=build_xgb_wrapper,
         scoring=mse_scorer,
         cv=ps,
         directory=temp_dir,
         project_name=project_name_val,
-        overwrite=overwrite_val
+        overwrite=overwrite_val,
+        max_trials=max_trials,
+        oracle_type="bayesian",
+        seed=42,
     )
 
     # Search for best hyperparameters
-    print(f"[SEARCH] Starting XGBoost hyperparameter tuning for {stock_symbol}...")
-    tuner.search(x_combined, y_combined)
+    logger.info("[SEARCH] Starting XGBoost hyperparameter tuning for %s...", stock_symbol)
+    _run_sklearn_tuner_search(tuner, x_combined, y_combined)
 
     # Get best hyperparameters
     best_hp = tuner.get_best_hyperparameters(num_trials=1)[0]
@@ -876,22 +1024,22 @@ def tune_xgboost_model(stock_symbol, x_training_dataset_df, y_training_dataset_d
     best_xgb_model.fit(x_train, y_train)
 
     # Print best hyperparameters
-    print("\n[XGB] Best XGBoost hyperparameters found:")
+    logger.info("%s", "\n[XGB] Best XGBoost hyperparameters found:")
     for param, value in best_hp.values.items():
-        print(f"  - {param}: {value}")
+        logger.info("%s", f"  - {param}: {value}")
 
     # Feature importance logging
     importances = best_xgb_model.feature_importances_
     feature_names = x_training_dataset_df.columns
 
-    print("\n[DATA] Top 10 Feature Importances (XGBoost):")
+    logger.info("%s", "\n[DATA] Top 10 Feature Importances (XGBoost):")
     feature_importance_df = pd.DataFrame({
         'feature': feature_names,
         'importance': importances
     }).sort_values('importance', ascending=False)
 
     for _, row in feature_importance_df.head(10).iterrows():
-        print(f"  - {row['feature']}: {row['importance']:.4f}")
+        logger.info("%s", f"  - {row['feature']}: {row['importance']:.4f}")
 
     # Save hyperparameters to database for future use
     tuning_time = time_module.time() - tuning_start_time
@@ -921,15 +1069,15 @@ def tune_xgboost_model(stock_symbol, x_training_dataset_df, y_training_dataset_d
             is_constrained=constrain_for_overfitting
         )
     except HYPERPARAMETER_SAVE_EXCEPTIONS as e:
-        print(f"[WARNING] Could not save XGB hyperparameters to DB: {e}")
+        logger.error("Could not save XGB hyperparameters to DB: %s", e, exc_info=True)
 
     # Cleanup tuning directory to save disk space
     if cleanup_after_tuning:
         try:
             shutil.rmtree(project_path)
-            print(f"[CLEANUP] Deleted tuning directory: {project_path}")
+            logger.info("[CLEANUP] Deleted tuning directory: %s", project_path)
         except (OSError, PermissionError) as e:
-            print(f"[WARNING] Could not delete tuning directory: {e}")
+            logger.warning("Could not delete tuning directory: %s", e)
 
     return best_xgb_model
 
@@ -1029,10 +1177,10 @@ def tune_ridge_model(stock_symbol, x_training_dataset_df, y_training_dataset_df,
                     missing_model_types=['ridge'],
                     message=f"Cached Ridge hyperparameters are unavailable for {stock_symbol}: {e}",
                 ) from e
-            print(f"[CACHE] Could not load cached Ridge HP: {e}, proceeding with tuning")
+            logger.info("%s", f"[CACHE] Could not load cached Ridge HP: {e}, proceeding with tuning")
 
         if cached_hp:
-            print(f"[CACHE] Using cached Ridge hyperparameters for {stock_symbol}")
+            logger.info("[CACHE] Using cached Ridge hyperparameters for %s", stock_symbol)
             try:
                 best_model = build_cached_ridge_model(cached_hp)
                 best_model.fit(x_train, y_train)
@@ -1046,7 +1194,7 @@ def tune_ridge_model(stock_symbol, x_training_dataset_df, y_training_dataset_df,
                         e,
                         invalidator=invalidate_hyperparameter_cache,
                     )
-                print(f"[CACHE] Could not restore cached Ridge HP: {e}, proceeding with tuning")
+                logger.info("%s", f"[CACHE] Could not restore cached Ridge HP: {e}, proceeding with tuning")
 
     if require_cached_hp:
         raise PredictionTrainingRequiredError(
@@ -1080,29 +1228,28 @@ def tune_ridge_model(stock_symbol, x_training_dataset_df, y_training_dataset_df,
     def build_ridge_wrapper(hp):
         return build_ridge_model(hp, constrain_for_overfitting=constrain_for_overfitting)
 
-    tuner = Sklearn(
-        oracle=kt.oracles.BayesianOptimizationOracle(
-            objective=kt.Objective('score', 'min'),
-            max_trials=max_trials, seed=42
-        ),
+    tuner = create_sklearn_tuner(
         hypermodel=build_ridge_wrapper,
         scoring=mse_scorer,
         cv=ps,
         directory=temp_dir,
         project_name=project_name_val,
-        overwrite=overwrite_val
+        overwrite=overwrite_val,
+        max_trials=max_trials,
+        oracle_type="bayesian",
+        seed=42,
     )
 
-    print(f"[SEARCH] Starting Ridge hyperparameter tuning for {stock_symbol}...")
-    tuner.search(x_combined, y_combined)
+    logger.info("[SEARCH] Starting Ridge hyperparameter tuning for %s...", stock_symbol)
+    _run_sklearn_tuner_search(tuner, x_combined, y_combined)
 
     best_hp = tuner.get_best_hyperparameters(num_trials=1)[0]
     best_model = tuner.hypermodel.build(best_hp)
     best_model.fit(x_train, y_train)
 
-    print("\n[RIDGE] Best Ridge hyperparameters found:")
+    logger.info("%s", "\n[RIDGE] Best Ridge hyperparameters found:")
     for param, value in best_hp.values.items():
-        print(f"  - {param}: {value}")
+        logger.info("%s", f"  - {param}: {value}")
 
     # Save to DB
     tuning_time = time_module.time() - tuning_start_time
@@ -1123,7 +1270,7 @@ def tune_ridge_model(stock_symbol, x_training_dataset_df, y_training_dataset_df,
             is_constrained=constrain_for_overfitting
         )
     except HYPERPARAMETER_SAVE_EXCEPTIONS as e:
-        print(f"[WARNING] Could not save Ridge hyperparameters to DB: {e}")
+        logger.error("Could not save Ridge hyperparameters to DB: %s", e, exc_info=True)
 
     if cleanup_after_tuning:
         try:
@@ -1227,10 +1374,10 @@ def tune_svr_model(stock_symbol, x_training_dataset_df, y_training_dataset_df,
                     missing_model_types=['svr'],
                     message=f"Cached SVR hyperparameters are unavailable for {stock_symbol}: {e}",
                 ) from e
-            print(f"[CACHE] Could not load cached SVR HP: {e}, proceeding with tuning")
+            logger.info("%s", f"[CACHE] Could not load cached SVR HP: {e}, proceeding with tuning")
 
         if cached_hp:
-            print(f"[CACHE] Using cached SVR hyperparameters for {stock_symbol}")
+            logger.info("[CACHE] Using cached SVR hyperparameters for %s", stock_symbol)
             try:
                 best_model = build_cached_svr_model(cached_hp)
                 _fit_svr_without_convergence_warnings(best_model, x_train, y_train)
@@ -1244,7 +1391,7 @@ def tune_svr_model(stock_symbol, x_training_dataset_df, y_training_dataset_df,
                         e,
                         invalidator=invalidate_hyperparameter_cache,
                     )
-                print(f"[CACHE] Could not restore cached SVR HP: {e}, proceeding with tuning")
+                logger.info("%s", f"[CACHE] Could not restore cached SVR HP: {e}, proceeding with tuning")
 
     if require_cached_hp:
         raise PredictionTrainingRequiredError(
@@ -1278,29 +1425,28 @@ def tune_svr_model(stock_symbol, x_training_dataset_df, y_training_dataset_df,
     def build_svr_wrapper(hp):
         return build_svr_model(hp, constrain_for_overfitting=constrain_for_overfitting)
 
-    tuner = Sklearn(
-        oracle=kt.oracles.BayesianOptimizationOracle(
-            objective=kt.Objective('score', 'min'),
-            max_trials=max_trials, seed=42
-        ),
+    tuner = create_sklearn_tuner(
         hypermodel=build_svr_wrapper,
         scoring=mse_scorer,
         cv=ps,
         directory=temp_dir,
         project_name=project_name_val,
-        overwrite=overwrite_val
+        overwrite=overwrite_val,
+        max_trials=max_trials,
+        oracle_type="bayesian",
+        seed=42,
     )
 
-    print(f"[SEARCH] Starting SVR hyperparameter tuning for {stock_symbol}...")
+    logger.info("[SEARCH] Starting SVR hyperparameter tuning for %s...", stock_symbol)
     _run_svr_tuning_search_without_convergence_warnings(tuner, x_combined, y_combined)
 
     best_hp = tuner.get_best_hyperparameters(num_trials=1)[0]
     best_model = tuner.hypermodel.build(best_hp)
     _fit_svr_without_convergence_warnings(best_model, x_train, y_train)
 
-    print("\n[SVR] Best SVR hyperparameters found:")
+    logger.info("%s", "\n[SVR] Best SVR hyperparameters found:")
     for param, value in best_hp.values.items():
-        print(f"  - {param}: {value}")
+        logger.info("%s", f"  - {param}: {value}")
 
     # Save to DB
     tuning_time = time_module.time() - tuning_start_time
@@ -1321,7 +1467,7 @@ def tune_svr_model(stock_symbol, x_training_dataset_df, y_training_dataset_df,
             is_constrained=constrain_for_overfitting
         )
     except HYPERPARAMETER_SAVE_EXCEPTIONS as e:
-        print(f"[WARNING] Could not save SVR hyperparameters to DB: {e}")
+        logger.error("Could not save SVR hyperparameters to DB: %s", e, exc_info=True)
 
     if cleanup_after_tuning:
         try:
@@ -1387,29 +1533,27 @@ def tune_svm_model(stock_symbol, training_dataset_df, max_trials=20):
 
     mse_scorer = make_scorer(mean_squared_error, greater_is_better=False)
 
-    tuner = Sklearn(
-        oracle=kt.oracles.BayesianOptimizationOracle(
-            objective=kt.Objective('score', 'min'),
-            max_trials=max_trials,
-            seed=42
-        ),
+    tuner = create_sklearn_tuner(
         hypermodel=build_svm_model,
         scoring=mse_scorer,
         cv=KFold(n_splits=5, shuffle=True, random_state=42),
         directory="tuning_dir",
         project_name=f"SVM_tuning_{stock_symbol}",
-        overwrite=False
+        overwrite=False,
+        max_trials=max_trials,
+        oracle_type="bayesian",
+        seed=42,
     )
 
-    tuner.search(x_train, y_train)
+    _run_sklearn_tuner_search(tuner, x_train, y_train)
 
     best_hp = tuner.get_best_hyperparameters(num_trials=1)[0]
     best_svm_model = tuner.hypermodel.build(best_hp)
     best_svm_model.fit(x_train, y_train)
 
-    print("[SVM] Best SVM hyperparameters found:")
+    logger.info("%s", "[SVM] Best SVM hyperparameters found:")
     for param, value in best_hp.values.items():
-        print(f"- {param}: {value}")
+        logger.info("%s", f"- {param}: {value}")
 
     return best_svm_model
 
@@ -1780,10 +1924,10 @@ def tune_lstm_model(stock, x_train_lstm, y_train_lstm, x_val_lstm, y_val_lstm, t
                     missing_model_types=['lstm'],
                     message=f"Cached LSTM hyperparameters are unavailable for {stock}: {e}",
                 ) from e
-            print(f"[WARN] Failed to load cached LSTM hyperparameters, will retune: {e}")
+            logger.warning("%s", f"[WARN] Failed to load cached LSTM hyperparameters, will retune: {e}")
 
         if cached is not None:
-            print(f"[CACHE] Loading cached LSTM hyperparameters for {stock}")
+            logger.info("%s", f"[CACHE] Loading cached LSTM hyperparameters for {stock}")
             try:
                 # Build model from cached hyperparameters
                 hp = kt.HyperParameters()
@@ -1802,7 +1946,7 @@ def tune_lstm_model(stock, x_train_lstm, y_train_lstm, x_val_lstm, y_val_lstm, t
                     epochs=epochs,
                     verbose=0,
                 )
-                print("[CACHE] Successfully rebuilt and fit LSTM model from cached hyperparameters")
+                logger.info("%s", "[CACHE] Successfully rebuilt and fit LSTM model from cached hyperparameters")
                 return best_model
             except CACHED_MODEL_RESTORE_EXCEPTIONS as e:
                 if require_cached_hp:
@@ -1812,7 +1956,7 @@ def tune_lstm_model(stock, x_train_lstm, y_train_lstm, x_val_lstm, y_val_lstm, t
                         e,
                         invalidator=invalidate_hyperparameter_cache,
                     )
-                print(f"[WARN] Failed to build from cached HP, will retune: {e}")
+                logger.warning("%s", f"[WARN] Failed to build from cached HP, will retune: {e}")
 
     if require_cached_hp:
         raise PredictionTrainingRequiredError(
@@ -1829,9 +1973,9 @@ def tune_lstm_model(stock, x_train_lstm, y_train_lstm, x_val_lstm, y_val_lstm, t
     finished_project_path = os.path.join(tuning_dir, project_name_val)
     temp_project_path = os.path.join(temp_dir, project_name_val)
 
-    print(f"Script directory: {script_dir}")
-    print(f"Finished tuning directory: {finished_project_path}")
-    print(f"Temporary tuning directory: {temp_project_path}")
+    logger.info("%s", f"Script directory: {script_dir}")
+    logger.info("%s", f"Finished tuning directory: {finished_project_path}")
+    logger.info("%s", f"Temporary tuning directory: {temp_project_path}")
 
     # PRIORITY 1: Check for finished tuning
     best_model = load_best_model_from_finished_tuning(
@@ -1840,7 +1984,7 @@ def tune_lstm_model(stock, x_train_lstm, y_train_lstm, x_val_lstm, y_val_lstm, t
         num_features
     )
     if best_model is not None:
-        print(f"[OK] Loaded best model from finished tuning: {finished_project_path}")
+        logger.info("%s", f"[OK] Loaded best model from finished tuning: {finished_project_path}")
         return best_model
 
     # --- PRIORITY 2: Check for partial tuning and continue ---
@@ -1849,10 +1993,10 @@ def tune_lstm_model(stock, x_train_lstm, y_train_lstm, x_val_lstm, y_val_lstm, t
 
     overwrite_val = False
     if os.path.exists(temp_project_path):
-        print(f"[RESUME] Found partial tuning at {temp_project_path}. Continuing tuning...")
+        logger.info("%s", f"[RESUME] Found partial tuning at {temp_project_path}. Continuing tuning...")
         overwrite_val = False  # Continue from existing
     else:
-        print("[NEW] No partial tuning found. Starting new tuning...")
+        logger.info("%s", "[NEW] No partial tuning found. Starting new tuning...")
         overwrite_val = True
 
     # Define tuner with HyperModel class (FIXED APPROACH)
@@ -1942,28 +2086,28 @@ def tune_lstm_model(stock, x_train_lstm, y_train_lstm, x_val_lstm, y_val_lstm, t
             break  # Success
 
         except tf.errors.ResourceExhaustedError as oom_error:
-            print(f"[WARN] OOM Error on attempt {attempt+1}: {oom_error}")
-            print("[CLEANUP] Clearing GPU memory and skipping failed trial...")
+            logger.warning("%s", f"[WARN] OOM Error on attempt {attempt+1}: {oom_error}")
+            logger.info("%s", "[CLEANUP] Clearing GPU memory and skipping failed trial...")
 
             tf.keras.backend.clear_session()
             import gc
             gc.collect()
 
             if attempt < retries - 1:
-                print(f"[WAIT] Waiting {delay} seconds before retry...")
+                logger.info("%s", f"[WAIT] Waiting {delay} seconds before retry...")
                 time.sleep(delay)
             else:
                 raise RuntimeError("LSTM tuning failed after all retries due to OOM errors") from oom_error
 
         except (UnicodeDecodeError, tf.errors.FailedPreconditionError, tf.errors.InternalError) as e:
-            print(f"Attempt {attempt+1} failed: {e}")
+            logger.info("%s", f"Attempt {attempt+1} failed: {e}")
             tf.keras.backend.clear_session()
             import gc
             gc.collect()
             if os.path.exists(temp_project_path):
                 shutil.rmtree(temp_project_path)
             if attempt < retries - 1:
-                print(f"[WAIT] Retrying in {delay} seconds...")
+                logger.info("%s", f"[WAIT] Retrying in {delay} seconds...")
                 time.sleep(delay)
             else:
                 raise RuntimeError(f"LSTM tuning failed after {retries} attempts: {e}") from e
@@ -1975,9 +2119,9 @@ def tune_lstm_model(stock, x_train_lstm, y_train_lstm, x_val_lstm, y_val_lstm, t
 
     best_hp = best_trials[0].hyperparameters
 
-    print("[OK] Best hyperparameters found:")
+    logger.info("%s", "[OK] Best hyperparameters found:")
     for param, value in best_hp.values.items():
-        print(f"- {param}: {value}")
+        logger.info("%s", f"- {param}: {value}")
 
     best_model = _restore_or_refit_sequence_tuner_model(
         tuner=tuner,
@@ -1993,8 +2137,8 @@ def tune_lstm_model(stock, x_train_lstm, y_train_lstm, x_val_lstm, y_val_lstm, t
         epochs=epochs,
         model_label='LSTM',
     )
-    print("Best model architecture:")
-    print(best_model.summary())
+    logger.info("%s", "Best model architecture:")
+    logger.info("%s", best_model.summary())
 
     # Save hyperparameters to database for future use
     tuning_time = time.time() - tuning_start_time
@@ -2024,38 +2168,38 @@ def tune_lstm_model(stock, x_train_lstm, y_train_lstm, x_val_lstm, y_val_lstm, t
             val_r2=val_r2_score,
             val_mae=val_mae
         )
-        print(f"[OK] LSTM hyperparameters saved to database for {stock}")
+        logger.info("[OK] LSTM hyperparameters saved to database for %s", stock)
     except HYPERPARAMETER_SAVE_EXCEPTIONS as e:
-        print(f"[WARN] Failed to save LSTM hyperparameters to database: {e}")
+        logger.error("Failed to save LSTM hyperparameters to database: %s", e, exc_info=True)
 
     # Cleanup temp dir
     if os.path.exists(temp_dir):
         try:
             shutil.rmtree(temp_dir)
-            print("[CLEANUP] Cleaned up local temp directory.")
+            logger.info("%s", "[CLEANUP] Cleaned up local temp directory.")
         except (OSError, PermissionError) as e:
-            print(f"Warning: Could not delete temp directory {temp_dir}. Error: {e}")
+            logger.warning("%s", f"Warning: Could not delete temp directory {temp_dir}. Error: {e}")
 
     if cleanup_after_tuning:
         # Delete the temp project path since we have the model and saved HP to DB
         if os.path.exists(temp_project_path):
             try:
                 shutil.rmtree(temp_project_path)
-                print(f"[OK] Cleaned up LSTM tuning directory: {temp_project_path}")
+                logger.info("%s", f"[OK] Cleaned up LSTM tuning directory: {temp_project_path}")
             except (OSError, PermissionError) as e:
-                print(f"[WARN] Could not delete LSTM tuning directory: {e}")
+                logger.warning("%s", f"[WARN] Could not delete LSTM tuning directory: {e}")
         # Also delete any existing final destination
         final_dest = os.path.join(script_dir, f"tuning_dir/{project_name_val}")
         if os.path.exists(final_dest):
             try:
                 shutil.rmtree(final_dest)
-                print(f"[OK] Cleaned up final LSTM tuning directory: {final_dest}")
+                logger.info("%s", f"[OK] Cleaned up final LSTM tuning directory: {final_dest}")
             except (OSError, PermissionError) as e:
-                print(f"[WARN] Could not delete final LSTM tuning directory: {e}")
+                logger.warning("%s", f"[WARN] Could not delete final LSTM tuning directory: {e}")
     else:
         # Move tuning folder to script directory (original behavior)
         final_dest = os.path.join(script_dir, f"tuning_dir/{project_name_val}")
-        print(f"Moving tuning folder to: {final_dest}")
+        logger.info("%s", f"Moving tuning folder to: {final_dest}")
         if os.path.exists(final_dest):
             shutil.rmtree(final_dest)
         shutil.move(temp_project_path, final_dest)
@@ -2319,10 +2463,10 @@ def tune_tcn_model(stock, x_train, y_train, x_val, y_val, time_steps, num_featur
                     missing_model_types=['tcn'],
                     message=f"Cached TCN hyperparameters are unavailable for {stock}: {e}",
                 ) from e
-            print(f"[WARN] Failed to load cached TCN hyperparameters, will retune: {e}")
+            logger.warning("%s", f"[WARN] Failed to load cached TCN hyperparameters, will retune: {e}")
 
         if cached is not None:
-            print(f"[CACHE] Loading cached TCN hyperparameters for {stock}")
+            logger.info("%s", f"[CACHE] Loading cached TCN hyperparameters for {stock}")
             try:
                 # Build model from cached hyperparameters
                 hp = kt.HyperParameters()
@@ -2342,7 +2486,7 @@ def tune_tcn_model(stock, x_train, y_train, x_val, y_val, time_steps, num_featur
                     epochs=epochs,
                     verbose=0,
                 )
-                print("[CACHE] Successfully rebuilt and fit TCN model from cached hyperparameters")
+                logger.info("%s", "[CACHE] Successfully rebuilt and fit TCN model from cached hyperparameters")
                 return best_model
             except CACHED_MODEL_RESTORE_EXCEPTIONS as e:
                 if require_cached_hp:
@@ -2352,7 +2496,7 @@ def tune_tcn_model(stock, x_train, y_train, x_val, y_val, time_steps, num_featur
                         e,
                         invalidator=invalidate_hyperparameter_cache,
                     )
-                print(f"[WARN] Failed to build from cached HP, will retune: {e}")
+                logger.warning("%s", f"[WARN] Failed to build from cached HP, will retune: {e}")
 
     if require_cached_hp:
         raise PredictionTrainingRequiredError(
@@ -2369,14 +2513,14 @@ def tune_tcn_model(stock, x_train, y_train, x_val, y_val, time_steps, num_featur
     finished_project_path = os.path.join(tuning_dir, project_name)
     temp_project_path = os.path.join(temp_dir, project_name)
     
-    print(f"\n[TCN] Starting TCN tuning for {stock}")
-    print(f"   Finished tuning directory: {finished_project_path}")
-    print(f"   Temporary tuning directory: {temp_project_path}")
+    logger.info("%s", f"\n[TCN] Starting TCN tuning for {stock}")
+    logger.info("%s", f"   Finished tuning directory: {finished_project_path}")
+    logger.info("%s", f"   Temporary tuning directory: {temp_project_path}")
     
     # PRIORITY 1: Check for finished tuning
     best_model = load_best_tcn_model(finished_project_path, time_steps, num_features)
     if best_model is not None:
-        print(f"[OK] Loaded best TCN model from finished tuning: {finished_project_path}")
+        logger.info("%s", f"[OK] Loaded best TCN model from finished tuning: {finished_project_path}")
         return best_model
     
     # Track tuning time for DB storage
@@ -2385,9 +2529,9 @@ def tune_tcn_model(stock, x_train, y_train, x_val, y_val, time_steps, num_featur
     # PRIORITY 2: Check for partial tuning and continue
     overwrite_val = not os.path.exists(temp_project_path)
     if not overwrite_val:
-        print(f"[RESUME] Found partial TCN tuning at {temp_project_path}. Continuing...")
+        logger.info("%s", f"[RESUME] Found partial TCN tuning at {temp_project_path}. Continuing...")
     else:
-        print("[NEW] No partial TCN tuning found. Starting new tuning...")
+        logger.info("%s", "[NEW] No partial TCN tuning found. Starting new tuning...")
     
     # Define TCN HyperModel
     class TCNHyperModel(kt.HyperModel):
@@ -2436,7 +2580,7 @@ def tune_tcn_model(stock, x_train, y_train, x_val, y_val, time_steps, num_featur
     # Run tuning with retries
     for attempt in range(retries):
         try:
-            print(f"\n[TCN] Tuning attempt {attempt + 1}/{retries}")
+            logger.info("%s", f"\n[TCN] Tuning attempt {attempt + 1}/{retries}")
             
             tuner.search(
                 x_train, y_train,
@@ -2448,23 +2592,23 @@ def tune_tcn_model(stock, x_train, y_train, x_val, y_val, time_steps, num_featur
             break  # Success
             
         except tf.errors.ResourceExhaustedError as oom_error:
-            print(f"[WARN] OOM Error on TCN attempt {attempt+1}: {oom_error}")
+            logger.warning("%s", f"[WARN] OOM Error on TCN attempt {attempt+1}: {oom_error}")
             tf.keras.backend.clear_session()
             import gc
             gc.collect()
             
             if attempt < retries - 1:
-                print(f"[WAIT] Waiting {delay} seconds before retry...")
+                logger.info("%s", f"[WAIT] Waiting {delay} seconds before retry...")
                 time.sleep(delay)
             else:
                 raise RuntimeError("TCN tuning failed due to OOM errors") from oom_error
                 
         except Exception as e:
-            print(f"[ERROR] TCN tuning attempt {attempt+1} failed: {e}")
+            logger.error("%s", f"[ERROR] TCN tuning attempt {attempt+1} failed: {e}")
             if os.path.exists(temp_project_path):
                 shutil.rmtree(temp_project_path)
             if attempt < retries - 1:
-                print(f"[WAIT] Retrying in {delay} seconds...")
+                logger.info("%s", f"[WAIT] Retrying in {delay} seconds...")
                 time.sleep(delay)
             else:
                 raise RuntimeError(f"TCN tuning failed after {retries} attempts: {e}") from e
@@ -2476,10 +2620,10 @@ def tune_tcn_model(stock, x_train, y_train, x_val, y_val, time_steps, num_featur
     
     best_hp = best_trials[0].hyperparameters
     
-    print("\n[OK] Best TCN hyperparameters found:")
+    logger.info("%s", "\n[OK] Best TCN hyperparameters found:")
     for param, value in best_hp.values.items():
         if param.startswith('tcn_'):
-            print(f"   - {param}: {value}")
+            logger.info("%s", f"   - {param}: {value}")
     
     best_model = _restore_or_refit_sequence_tuner_model(
         tuner=tuner,
@@ -2496,7 +2640,7 @@ def tune_tcn_model(stock, x_train, y_train, x_val, y_val, time_steps, num_featur
         model_label='TCN',
     )
     
-    print("\nTCN Model Summary:")
+    logger.info("%s", "\nTCN Model Summary:")
     best_model.summary()
     
     # Save hyperparameters to database for future use
@@ -2528,37 +2672,37 @@ def tune_tcn_model(stock, x_train, y_train, x_val, y_val, time_steps, num_featur
             val_r2=val_r2_score,
             val_mae=val_mae
         )
-        print(f"[OK] TCN hyperparameters saved to database for {stock}")
+        logger.info("[OK] TCN hyperparameters saved to database for %s", stock)
     except HYPERPARAMETER_SAVE_EXCEPTIONS as e:
-        print(f"[WARN] Failed to save TCN hyperparameters to database: {e}")
+        logger.error("Failed to save TCN hyperparameters to database: %s", e, exc_info=True)
     
     # Cleanup temp directory and optionally the final tuning directory
     if os.path.exists(temp_dir):
         try:
             shutil.rmtree(temp_dir)
         except (OSError, PermissionError) as e:
-            print(f"[WARN] Could not delete temp directory: {e}")
+            logger.warning("%s", f"[WARN] Could not delete temp directory: {e}")
     
     if cleanup_after_tuning:
         # Delete the temp project path since we have the model and saved HP to DB
         if os.path.exists(temp_project_path):
             try:
                 shutil.rmtree(temp_project_path)
-                print(f"[OK] Cleaned up TCN tuning directory: {temp_project_path}")
+                logger.info("%s", f"[OK] Cleaned up TCN tuning directory: {temp_project_path}")
             except (OSError, PermissionError) as e:
-                print(f"[WARN] Could not delete TCN tuning directory: {e}")
+                logger.warning("%s", f"[WARN] Could not delete TCN tuning directory: {e}")
         # Also delete any existing final destination
         final_dest = os.path.join(script_dir, f"tuning_dir/{project_name}")
         if os.path.exists(final_dest):
             try:
                 shutil.rmtree(final_dest)
-                print(f"[OK] Cleaned up final TCN tuning directory: {final_dest}")
+                logger.info("%s", f"[OK] Cleaned up final TCN tuning directory: {final_dest}")
             except (OSError, PermissionError) as e:
-                print(f"[WARN] Could not delete final TCN tuning directory: {e}")
+                logger.warning("%s", f"[WARN] Could not delete final TCN tuning directory: {e}")
     else:
         # Move tuning folder to permanent location (original behavior)
         final_dest = os.path.join(script_dir, f"tuning_dir/{project_name}")
-        print(f"Moving TCN tuning folder to: {final_dest}")
+        logger.info("%s", f"Moving TCN tuning folder to: {final_dest}")
         if os.path.exists(final_dest):
             shutil.rmtree(final_dest)
         shutil.move(temp_project_path, final_dest)
@@ -2579,13 +2723,13 @@ def load_best_tcn_model(finished_project_path, time_steps, num_features):
     - keras.Model: Loaded TCN model, or None if not found
     """
     if not os.path.exists(finished_project_path):
-        print(f"[INFO] No finished TCN tuning found at: {finished_project_path}")
+        logger.info("%s", f"[INFO] No finished TCN tuning found at: {finished_project_path}")
         return None
     
     try:
         oracle_path = os.path.join(finished_project_path, "oracle.json")
         if not os.path.exists(oracle_path):
-            print(f"[WARN] oracle.json not found in {finished_project_path}")
+            logger.warning("%s", f"[WARN] oracle.json not found in {finished_project_path}")
             return None
         
         # Load tuner to get best hyperparameters
@@ -2600,18 +2744,18 @@ def load_best_tcn_model(finished_project_path, time_steps, num_features):
         
         best_trials = temp_tuner.oracle.get_best_trials(num_trials=1)
         if not best_trials:
-            print("[WARN] No successful TCN trials found")
+            logger.warning("%s", "[WARN] No successful TCN trials found")
             return None
         
         best_hp = best_trials[0].hyperparameters
         best_model = build_tcn_model(best_hp, input_shape=(time_steps, num_features))
         best_model.build(input_shape=(None, time_steps, num_features))
         
-        print(f"[OK] Loaded TCN model from {finished_project_path}")
+        logger.info("%s", f"[OK] Loaded TCN model from {finished_project_path}")
         return best_model
         
     except Exception as e:
-        print(f"[ERROR] Failed to load TCN model: {e}")
+        logger.error("%s", f"[ERROR] Failed to load TCN model: {e}")
         return None
 
 
@@ -2695,7 +2839,7 @@ def predict_with_uncertainty(model, x_input, n_iterations=50, model_type='tcn'):
         except Exception as e:
             # Fallback to regular predict if training mode fails
             if i == 0:
-                print(f"[WARN] {model_type.upper()} MC Dropout failed, using regular predict: {e}")
+                logger.warning("%s", f"[WARN] {model_type.upper()} MC Dropout failed, using regular predict: {e}")
             pred = model.predict(x_input, verbose=0)
             predictions.append(pred.flatten()[0])
     
@@ -2858,7 +3002,7 @@ def load_best_model_from_finished_tuning(finished_project_path, time_steps, num_
     - keras.Model: The loaded best model, or None if not found/loadable
     """
     if not os.path.exists(finished_project_path):
-        print(f"[INFO] No finished tuning found at: {finished_project_path}")
+        logger.info("%s", f"[INFO] No finished tuning found at: {finished_project_path}")
         return None
 
     try:
@@ -2866,7 +3010,7 @@ def load_best_model_from_finished_tuning(finished_project_path, time_steps, num_
         oracle_path = os.path.join(finished_project_path, "oracle.json")
 
         if not os.path.exists(oracle_path):
-            print(f"[WARN] oracle.json not found in {finished_project_path}")
+            logger.warning("%s", f"[WARN] oracle.json not found in {finished_project_path}")
             return None
 
         # Load the tuner to get best hyperparameters
@@ -2883,7 +3027,7 @@ def load_best_model_from_finished_tuning(finished_project_path, time_steps, num_
         best_trials = temp_tuner.oracle.get_best_trials(num_trials=1)
 
         if not best_trials:
-            print(f"[WARN] No successful trials found in {finished_project_path}")
+            logger.warning("%s", f"[WARN] No successful trials found in {finished_project_path}")
             return None
 
         best_hp = best_trials[0].hyperparameters
@@ -2892,18 +3036,18 @@ def load_best_model_from_finished_tuning(finished_project_path, time_steps, num_
         best_model = build_lstm_model(best_hp, input_shape=(time_steps, num_features))
         best_model.build(input_shape=(None, time_steps, num_features))
 
-        print("[OK] Successfully loaded best model from finished tuning:")
-        print(f"   Path: {finished_project_path}")
-        print("   Best hyperparameters:")
+        logger.info("%s", "[OK] Successfully loaded best model from finished tuning:")
+        logger.info("%s", f"   Path: {finished_project_path}")
+        logger.info("%s", "   Best hyperparameters:")
         for param, value in best_hp.values.items():
-            print(f"     - {param}: {value}")
+            logger.info("%s", f"     - {param}: {value}")
 
         return best_model
 
     except (FileNotFoundError, KeyError, ValueError, RuntimeError) as e:
-        print(f"[WARN] Failed to load model from {finished_project_path}")
-        print(f"   Error: {e}")
-        print("   Will start new tuning instead.")
+        logger.warning("%s", f"[WARN] Failed to load model from {finished_project_path}")
+        logger.error("%s", f"   Error: {e}")
+        logger.info("%s", "   Will start new tuning instead.")
         return None
 
 def detect_overfitting(train_metrics, val_metrics, test_metrics, model_name, threshold=0.15, use_multi_metric=True):
@@ -2973,29 +3117,29 @@ def detect_overfitting(train_metrics, val_metrics, test_metrics, model_name, thr
         
         is_overfitted = overfitting_score >= threshold
         
-        print(f"\n{'='*60}")
-        print(f"[DETECT] MULTI-METRIC OVERFITTING DETECTION: {model_name}")
-        print(f"{'='*60}")
-        print("METRICS:")
-        print(f"  Train:      MSE={train_metrics['mse']:.6f}  R2={train_metrics['r2']:.4f}  MAE={train_metrics['mae']:.6f}")
-        print(f"  Validation: MSE={val_metrics['mse']:.6f}  R2={val_metrics['r2']:.4f}  MAE={val_metrics['mae']:.6f}")
-        print(f"  Test:       MSE={test_metrics['mse']:.6f}  R2={test_metrics['r2']:.4f}  MAE={test_metrics['mae']:.6f}")
-        print(f"{'-'*60}")
-        print("DEGRADATION ANALYSIS:")
-        print(f"  MSE:         Train->Val={train_val_mse_ratio*100:>6.2f}%  Val->Test={val_test_mse_ratio*100:>6.2f}%  Score={mse_score:.4f}")
-        print(f"  R2:          Train->Val={train_val_r2_ratio*100:>6.2f}%  Val->Test={val_test_r2_ratio*100:>6.2f}%  Score={r2_degradation_score:.4f}")
-        print(f"  MAE:         Train->Val={train_val_mae_ratio*100:>6.2f}%  Val->Test={val_test_mae_ratio*100:>6.2f}%  Score={mae_score:.4f}")
-        print(f"  Consistency: {consistency_score:.4f}")
-        print(f"{'-'*60}")
-        print("FINAL ASSESSMENT:")
-        print(f"  Combined overfitting score: {overfitting_score:.4f}")
-        print(f"  Threshold:                  {threshold:.4f}")
-        print(f"{'-'*60}")
+        logger.info("%s", f"\n{'='*60}")
+        logger.info("%s", f"[DETECT] MULTI-METRIC OVERFITTING DETECTION: {model_name}")
+        logger.info("%s", f"{'='*60}")
+        logger.info("%s", "METRICS:")
+        logger.info("%s", f"  Train:      MSE={train_metrics['mse']:.6f}  R2={train_metrics['r2']:.4f}  MAE={train_metrics['mae']:.6f}")
+        logger.info("%s", f"  Validation: MSE={val_metrics['mse']:.6f}  R2={val_metrics['r2']:.4f}  MAE={val_metrics['mae']:.6f}")
+        logger.info("%s", f"  Test:       MSE={test_metrics['mse']:.6f}  R2={test_metrics['r2']:.4f}  MAE={test_metrics['mae']:.6f}")
+        logger.info("%s", f"{'-'*60}")
+        logger.info("%s", "DEGRADATION ANALYSIS:")
+        logger.info("%s", f"  MSE:         Train->Val={train_val_mse_ratio*100:>6.2f}%  Val->Test={val_test_mse_ratio*100:>6.2f}%  Score={mse_score:.4f}")
+        logger.info("%s", f"  R2:          Train->Val={train_val_r2_ratio*100:>6.2f}%  Val->Test={val_test_r2_ratio*100:>6.2f}%  Score={r2_degradation_score:.4f}")
+        logger.info("%s", f"  MAE:         Train->Val={train_val_mae_ratio*100:>6.2f}%  Val->Test={val_test_mae_ratio*100:>6.2f}%  Score={mae_score:.4f}")
+        logger.info("%s", f"  Consistency: {consistency_score:.4f}")
+        logger.info("%s", f"{'-'*60}")
+        logger.info("%s", "FINAL ASSESSMENT:")
+        logger.info("%s", f"  Combined overfitting score: {overfitting_score:.4f}")
+        logger.info("%s", f"  Threshold:                  {threshold:.4f}")
+        logger.info("%s", f"{'-'*60}")
         
         if is_overfitted:
-            print(f"[WARN] OVERFITTING DETECTED! (score: {overfitting_score:.4f} > threshold: {threshold:.4f})")
+            logger.warning("%s", f"[WARN] OVERFITTING DETECTED! (score: {overfitting_score:.4f} > threshold: {threshold:.4f})")
         else:
-            print(f"[OK] No overfitting detected (score: {overfitting_score:.4f} <= threshold: {threshold:.4f})")
+            logger.info("%s", f"[OK] No overfitting detected (score: {overfitting_score:.4f} <= threshold: {threshold:.4f})")
     
     else:
         # ===== LEGACY SINGLE-METRIC DETECTION (MSE only) =====
@@ -3008,25 +3152,25 @@ def detect_overfitting(train_metrics, val_metrics, test_metrics, model_name, thr
         })
         is_overfitted = overfitting_score >= threshold
         
-        print(f"\n{'='*60}")
-        print(f"[DETECT] OVERFITTING DETECTION: {model_name}")
-        print(f"{'='*60}")
-        print(f"Train MSE:      {train_metrics['mse']:.6f}  |  R2: {train_metrics['r2']:.4f}")
-        print(f"Validation MSE: {val_metrics['mse']:.6f}  |  R2: {val_metrics['r2']:.4f}")
-        print(f"Test MSE:       {test_metrics['mse']:.6f}  |  R2: {test_metrics['r2']:.4f}")
-        print(f"{'-'*60}")
-        print(f"Train -> Val degradation: {train_val_mse_ratio*100:.2f}%")
-        print(f"Val -> Test degradation:  {val_test_mse_ratio*100:.2f}%")
-        print(f"Overfitting score:       {overfitting_score:.4f}")
-        print(f"Threshold:               {threshold:.4f}")
-        print(f"{'-'*60}")
+        logger.info("%s", f"\n{'='*60}")
+        logger.info("%s", f"[DETECT] OVERFITTING DETECTION: {model_name}")
+        logger.info("%s", f"{'='*60}")
+        logger.info("%s", f"Train MSE:      {train_metrics['mse']:.6f}  |  R2: {train_metrics['r2']:.4f}")
+        logger.info("%s", f"Validation MSE: {val_metrics['mse']:.6f}  |  R2: {val_metrics['r2']:.4f}")
+        logger.info("%s", f"Test MSE:       {test_metrics['mse']:.6f}  |  R2: {test_metrics['r2']:.4f}")
+        logger.info("%s", f"{'-'*60}")
+        logger.info("%s", f"Train -> Val degradation: {train_val_mse_ratio*100:.2f}%")
+        logger.info("%s", f"Val -> Test degradation:  {val_test_mse_ratio*100:.2f}%")
+        logger.info("%s", f"Overfitting score:       {overfitting_score:.4f}")
+        logger.info("%s", f"Threshold:               {threshold:.4f}")
+        logger.info("%s", f"{'-'*60}")
         
         if is_overfitted:
-            print(f"[WARN] OVERFITTING DETECTED! (score: {overfitting_score:.4f} > threshold: {threshold:.4f})")
+            logger.warning("%s", f"[WARN] OVERFITTING DETECTED! (score: {overfitting_score:.4f} > threshold: {threshold:.4f})")
         else:
-            print(f"[OK] No overfitting detected (score: {overfitting_score:.4f} <= threshold: {threshold:.4f})")
+            logger.info("%s", f"[OK] No overfitting detected (score: {overfitting_score:.4f} <= threshold: {threshold:.4f})")
 
-    print(f"{'='*60}\n")
+    logger.info("%s", f"{'='*60}\n")
     return is_overfitted, overfitting_score, details
 
 def check_data_health(x_train, x_val, x_test, y_train, y_val, y_test, model_name, stock_symbol=None):
@@ -3049,9 +3193,9 @@ def check_data_health(x_train, x_val, x_test, y_train, y_val, y_test, model_name
     }
     
     ticker_label = f" ({stock_symbol})" if stock_symbol else ""
-    print(f"\n{'='*60}")
-    print(f"[DIAG] DATA HEALTH CHECK: {model_name}{ticker_label}")
-    print(f"{'='*60}")
+    logger.info("%s", f"\n{'='*60}")
+    logger.info("%s", f"[DIAG] DATA HEALTH CHECK: {model_name}{ticker_label}")
+    logger.info("%s", f"{'='*60}")
     
     # Check 1: Sample sizes
     train_size = len(x_train)
@@ -3059,11 +3203,11 @@ def check_data_health(x_train, x_val, x_test, y_train, y_val, y_test, model_name
     test_size = len(x_test)
     feature_count = x_train.shape[1] if len(x_train.shape) > 1 else 1
     
-    print("[DATA] Dataset Sizes:")
-    print(f"   Train: {train_size} samples")
-    print(f"   Val:   {val_size} samples")
-    print(f"   Test:  {test_size} samples")
-    print(f"   Features: {feature_count}")
+    logger.info("%s", "[DATA] Dataset Sizes:")
+    logger.info("%s", f"   Train: {train_size} samples")
+    logger.info("%s", f"   Val:   {val_size} samples")
+    logger.info("%s", f"   Test:  {test_size} samples")
+    logger.info("%s", f"   Features: {feature_count}")
     
     # Check 2: Feature-to-sample ratio
     samples_per_feature = train_size / max(feature_count, 1)
@@ -3071,18 +3215,18 @@ def check_data_health(x_train, x_val, x_test, y_train, y_val, y_test, model_name
         diagnostics['warnings'].append(f"Very few samples per feature ({samples_per_feature:.1f})")
         diagnostics['recommendations'].append("Consider dimensionality reduction or getting more data")
         diagnostics['pass_diagnostic'] = False
-        print(f"   [WARN] Warning: Only {samples_per_feature:.1f} samples per feature (recommend >10)")
+        logger.warning("%s", f"   [WARN] Warning: Only {samples_per_feature:.1f} samples per feature (recommend >10)")
     else:
-        print(f"   [OK] Samples per feature: {samples_per_feature:.1f}")
+        logger.info("%s", f"   [OK] Samples per feature: {samples_per_feature:.1f}")
     
     # Check 3: Dataset size balance
     val_ratio = val_size / train_size
     # test_ratio = test_size / train_size
     if val_ratio < 0.1 or val_ratio > 0.4:
         diagnostics['warnings'].append(f"Validation set size unusual ({val_ratio*100:.1f}% of train)")
-        print(f"   [WARN] Warning: Val/Train ratio {val_ratio*100:.1f}% (recommend 15-25%)")
+        logger.warning("%s", f"   [WARN] Warning: Val/Train ratio {val_ratio*100:.1f}% (recommend 15-25%)")
     else:
-        print(f"   [OK] Val/Train ratio: {val_ratio*100:.1f}%")
+        logger.info("%s", f"   [OK] Val/Train ratio: {val_ratio*100:.1f}%")
     
     # Check 4: Target variance
     y_train_var = np.var(y_train)
@@ -3091,38 +3235,38 @@ def check_data_health(x_train, x_val, x_test, y_train, y_val, y_test, model_name
     
     variance_ratio = max(y_train_var, y_val_var, y_test_var) / (min(y_train_var, y_val_var, y_test_var) + 1e-10)
     
-    print("\n[VAR] Target Variance:")
-    print(f"   Train: {y_train_var:.6f}")
-    print(f"   Val:   {y_val_var:.6f}")
-    print(f"   Test:  {y_test_var:.6f}")
+    logger.info("%s", "\n[VAR] Target Variance:")
+    logger.info("%s", f"   Train: {y_train_var:.6f}")
+    logger.info("%s", f"   Val:   {y_val_var:.6f}")
+    logger.info("%s", f"   Test:  {y_test_var:.6f}")
     
     if variance_ratio > 10:
         diagnostics['warnings'].append(f"High variance mismatch ({variance_ratio:.1f}x)")
         diagnostics['recommendations'].append("Data splits may not be representative - consider reshuffling")
-        print(f"   [WARN] Warning: {variance_ratio:.1f}x variance difference (may indicate distribution shift)")
+        logger.warning("%s", f"   [WARN] Warning: {variance_ratio:.1f}x variance difference (may indicate distribution shift)")
     else:
-        print(f"   [OK] Variance ratio: {variance_ratio:.1f}x")
+        logger.info("%s", f"   [OK] Variance ratio: {variance_ratio:.1f}x")
     
     # Check 5: Check for extremely small values that might indicate scaling issues
     y_train_mean = np.mean(np.abs(y_train))
     if y_train_mean < 1e-6:
         diagnostics['warnings'].append("Target values extremely small (potential scaling issue)")
-        print(f"   [WARN] Warning: Target mean {y_train_mean:.2e} very small")
+        logger.warning("%s", f"   [WARN] Warning: Target mean {y_train_mean:.2e} very small")
     
-    print(f"{'='*60}")
+    logger.info("%s", f"{'='*60}")
     
     if diagnostics['warnings']:
-        print(f"\n[WARN] {len(diagnostics['warnings'])} warning(s) detected:")
+        logger.warning("%s", f"\n[WARN] {len(diagnostics['warnings'])} warning(s) detected:")
         for warning in diagnostics['warnings']:
-            print(f"   - {warning}")
+            logger.warning("%s", f"   - {warning}")
         if diagnostics['recommendations']:
-            print("\n[TIPS] Recommendations:")
+            logger.info("%s", "\n[TIPS] Recommendations:")
             for rec in diagnostics['recommendations']:
-                print(f"   - {rec}")
+                logger.info("%s", f"   - {rec}")
     else:
-        print("\n[OK] All diagnostic checks passed")
+        logger.info("%s", "\n[OK] All diagnostic checks passed")
     
-    print(f"{'='*60}\n")
+    logger.info("%s", f"{'='*60}\n")
     
     return diagnostics
 
@@ -3213,9 +3357,9 @@ def train_and_validate_models(stock_symbol, x_train, x_val, x_test, y_train_scal
         max_retrains = 1
     
     # Run diagnostic checks before training
-    print("\n" + "="*60)
-    print("[DIAG] RUNNING PRE-TRAINING DIAGNOSTICS")
-    print("="*60)
+    logger.info("%s", "\n" + "="*60)
+    logger.info("%s", "[DIAG] RUNNING PRE-TRAINING DIAGNOSTICS")
+    logger.info("%s", "="*60)
     
     diagnostics_rf = check_data_health(
         x_train, x_val, x_test,
@@ -3246,9 +3390,9 @@ def train_and_validate_models(stock_symbol, x_train, x_val, x_test, y_train_scal
     lstm_datasets = None
     if use_sequence_model:
         seq_label = "TCN" if use_tcn else "LSTM"
-        print("\n" + "="*60)
-        print(f"[DATA] PREPARING {seq_label} SEQUENCE DATASETS")
-        print("="*60)
+        logger.info("%s", "\n" + "="*60)
+        logger.info("%s", f"[DATA] PREPARING {seq_label} SEQUENCE DATASETS")
+        logger.info("%s", "="*60)
 
         lstm_datasets = prepare_lstm_datasets(
             x_train, y_train_scaled,
@@ -3257,16 +3401,16 @@ def train_and_validate_models(stock_symbol, x_train, x_val, x_test, y_train_scal
             time_steps
         )
 
-        print(f"[OK] {seq_label} sequence datasets prepared:")
-        print(f"   - Training samples: {lstm_datasets['metadata']['train_samples']}")
-        print(f"   - Validation samples: {lstm_datasets['metadata']['val_samples']}")
-        print(f"   - Test samples: {lstm_datasets['metadata']['test_samples']}")
-        print(f"   - Time steps: {lstm_datasets['metadata']['time_steps']}")
-        print(f"   - Features: {lstm_datasets['metadata']['num_features']}")
+        logger.info("%s", f"[OK] {seq_label} sequence datasets prepared:")
+        logger.info("%s", f"   - Training samples: {lstm_datasets['metadata']['train_samples']}")
+        logger.info("%s", f"   - Validation samples: {lstm_datasets['metadata']['val_samples']}")
+        logger.info("%s", f"   - Test samples: {lstm_datasets['metadata']['test_samples']}")
+        logger.info("%s", f"   - Time steps: {lstm_datasets['metadata']['time_steps']}")
+        logger.info("%s", f"   - Features: {lstm_datasets['metadata']['num_features']}")
     else:
-        print("\n" + "="*60)
-        print("[INFO] SEQUENCE MODEL DISABLED — Training RF + XGB + Ridge + SVR only")
-        print("="*60)
+        logger.info("%s", "\n" + "="*60)
+        logger.info("%s", "[INFO] SEQUENCE MODEL DISABLED — Training RF + XGB + Ridge + SVR only")
+        logger.info("%s", "="*60)
 
     lstm_model = None
     tcn_model = None
@@ -3281,11 +3425,11 @@ def train_and_validate_models(stock_symbol, x_train, x_val, x_test, y_train_scal
     # ===== SEQUENCE MODEL TRAINING (TCN or LSTM) =====
     if use_sequence_model and use_tcn:
         # ===== TCN TRAINING LOOP =====
-        print("\n" + "="*60)
-        print("[TCN] STARTING TCN MODEL TRAINING")
-        print("="*60)
-        print("[INFO] TCN (Temporal Convolutional Network) selected as sequence model")
-        print("[INFO] TCN advantages: parallelizable, better gradient flow, less prone to mode collapse")
+        logger.info("%s", "\n" + "="*60)
+        logger.info("%s", "[TCN] STARTING TCN MODEL TRAINING")
+        logger.info("%s", "="*60)
+        logger.info("%s", "[INFO] TCN (Temporal Convolutional Network) selected as sequence model")
+        logger.info("%s", "[INFO] TCN advantages: parallelizable, better gradient flow, less prone to mode collapse")
 
         tcn_current_trials = tcn_trials
         # Cap sequence model retrains — each retrain does a full Keras Tuner search
@@ -3293,7 +3437,7 @@ def train_and_validate_models(stock_symbol, x_train, x_val, x_test, y_train_scal
         tcn_max_retrains = min(max_retrains, 5)
 
         for tcn_attempt in range(tcn_max_retrains):
-            print(f"\n[DATA] TCN Training Attempt {tcn_attempt + 1}/{tcn_max_retrains}")
+            logger.info("%s", f"\n[DATA] TCN Training Attempt {tcn_attempt + 1}/{tcn_max_retrains}")
 
             tcn_model = tune_tcn_model(
                 stock_symbol,
@@ -3332,42 +3476,42 @@ def train_and_validate_models(stock_symbol, x_train, x_val, x_test, y_train_scal
             )
 
             if not tcn_overfitted:
-                print(f"[OK] TCN model accepted after {tcn_attempt + 1} attempt(s)")
+                logger.info("%s", f"[OK] TCN model accepted after {tcn_attempt + 1} attempt(s)")
                 break
             elif tcn_overfitting_score > 1.0:
                 # Score is far beyond recoverable — model fundamentally cannot generalize
                 # on this data. More hyperparameter search won't fix it.
-                print(f"[WARN] TCN overfitting score ({tcn_overfitting_score:.2f}) is extreme (>{1.0}) — model cannot generalize.")
-                print("   Accepting current best model and continuing to next model type.")
+                logger.warning("%s", f"[WARN] TCN overfitting score ({tcn_overfitting_score:.2f}) is extreme (>{1.0}) — model cannot generalize.")
+                logger.info("%s", "   Accepting current best model and continuing to next model type.")
                 break
             elif tcn_attempt < tcn_max_retrains - 1:
                 if tcn_attempt == 0:
                     try:
                         from db_interactions import invalidate_hyperparameters
                         invalidate_hyperparameters(ticker=stock_symbol, model_type='tcn')
-                        print("[CACHE] Invalidated bad TCN cached hyperparameters")
+                        logger.info("%s", "[CACHE] Invalidated bad TCN cached hyperparameters")
                     except ImportError:
                         pass
-                print("[WARN] Retraining TCN with adjusted hyperparameters...")
-                print(f"   Increasing trials: {tcn_current_trials} -> {tcn_current_trials + tcn_retrain_increment}")
+                logger.warning("%s", "[WARN] Retraining TCN with adjusted hyperparameters...")
+                logger.info("%s", f"   Increasing trials: {tcn_current_trials} -> {tcn_current_trials + tcn_retrain_increment}")
                 tcn_current_trials += tcn_retrain_increment
             else:
-                print("[WARN] TCN reached maximum retrain attempts. Accepting current model.")
+                logger.warning("%s", "[WARN] TCN reached maximum retrain attempts. Accepting current model.")
 
         sequence_model = tcn_model
         sequence_model_overfitted = tcn_overfitted
         sequence_model_name = "TCN"
     elif use_sequence_model and not use_tcn:
         # ===== LSTM TRAINING LOOP =====
-        print("\n" + "="*60)
-        print("[LSTM] STARTING LSTM MODEL TRAINING")
-        print("="*60)
+        logger.info("%s", "\n" + "="*60)
+        logger.info("%s", "[LSTM] STARTING LSTM MODEL TRAINING")
+        logger.info("%s", "="*60)
 
         # Cap sequence model retrains — each retrain does a full Keras Tuner search
         lstm_max_retrains = min(max_retrains, 5)
 
         for lstm_attempt in range(lstm_max_retrains):
-            print(f"\n[DATA] LSTM Training Attempt {lstm_attempt + 1}/{lstm_max_retrains}")
+            logger.info("%s", f"\n[DATA] LSTM Training Attempt {lstm_attempt + 1}/{lstm_max_retrains}")
 
             lstm_model = tune_lstm_model(
                 stock_symbol,
@@ -3407,29 +3551,29 @@ def train_and_validate_models(stock_symbol, x_train, x_val, x_test, y_train_scal
             )
 
             if not lstm_overfitted:
-                print(f"[OK] LSTM model accepted after {lstm_attempt + 1} attempt(s)")
+                logger.info("%s", f"[OK] LSTM model accepted after {lstm_attempt + 1} attempt(s)")
                 break
             elif lstm_overfitting_score > 1.0:
                 # Score is far beyond recoverable — model fundamentally cannot generalize
                 # on this data. More hyperparameter search won't fix it.
-                print(f"[WARN] LSTM overfitting score ({lstm_overfitting_score:.2f}) is extreme (>{1.0}) — model cannot generalize.")
-                print("   Accepting current best model and continuing to next model type.")
+                logger.warning("%s", f"[WARN] LSTM overfitting score ({lstm_overfitting_score:.2f}) is extreme (>{1.0}) — model cannot generalize.")
+                logger.info("%s", "   Accepting current best model and continuing to next model type.")
                 break
             elif lstm_attempt < lstm_max_retrains - 1:
                 if lstm_attempt == 0:
                     try:
                         from db_interactions import invalidate_hyperparameters
                         invalidate_hyperparameters(ticker=stock_symbol, model_type='lstm')
-                        print("[CACHE] Invalidated bad LSTM cached hyperparameters")
+                        logger.info("%s", "[CACHE] Invalidated bad LSTM cached hyperparameters")
                     except ImportError:
                         pass
-                print("[WARN] Retraining LSTM with adjusted hyperparameters...")
-                print(f"   Increasing trials: {lstm_trials} -> {lstm_trials + lstm_retrain_trials_increment}")
-                print(f"   Increasing executions: {lstm_executions} -> {lstm_executions + lstm_retrain_executions_increment}")
+                logger.warning("%s", "[WARN] Retraining LSTM with adjusted hyperparameters...")
+                logger.info("%s", f"   Increasing trials: {lstm_trials} -> {lstm_trials + lstm_retrain_trials_increment}")
+                logger.info("%s", f"   Increasing executions: {lstm_executions} -> {lstm_executions + lstm_retrain_executions_increment}")
                 lstm_trials += lstm_retrain_trials_increment
                 lstm_executions += lstm_retrain_executions_increment
             else:
-                print("[WARN] LSTM reached maximum retrain attempts. Accepting current model.")
+                logger.warning("%s", "[WARN] LSTM reached maximum retrain attempts. Accepting current model.")
 
         sequence_model = lstm_model
         sequence_model_overfitted = lstm_overfitted
@@ -3441,9 +3585,9 @@ def train_and_validate_models(stock_symbol, x_train, x_val, x_test, y_train_scal
         sequence_model_name = "none"
 
     # ===== RANDOM FOREST TRAINING LOOP =====
-    print("\n" + "="*60)
-    print("[RF] STARTING RANDOM FOREST MODEL TRAINING")
-    print("="*60)
+    logger.info("%s", "\n" + "="*60)
+    logger.info("%s", "[RF] STARTING RANDOM FOREST MODEL TRAINING")
+    logger.info("%s", "="*60)
     
     rf_previous_hyperparams = None
     rf_identical_count = 0
@@ -3451,14 +3595,14 @@ def train_and_validate_models(stock_symbol, x_train, x_val, x_test, y_train_scal
     rf_search_space_constrained = False
 
     for rf_attempt in range(max_retrains):
-        print(f"\n[DATA] Random Forest Training Attempt {rf_attempt + 1}/{max_retrains}")
+        logger.info("%s", f"\n[DATA] Random Forest Training Attempt {rf_attempt + 1}/{max_retrains}")
         
         # Constrain search space if overfitting detected in previous attempts
         if rf_attempt > 0 and rf_overfitted and not rf_search_space_constrained:
-            print("\n[TUNE] APPLYING SEARCH SPACE CONSTRAINTS (overfitting detected)")
-            print("   - Reducing max_depth ceiling: 50 -> 30")
-            print("   - Increasing min_samples_leaf floor: 1 -> 2")
-            print("   - Forcing bootstrap=True for better generalization")
+            logger.info("%s", "\n[TUNE] APPLYING SEARCH SPACE CONSTRAINTS (overfitting detected)")
+            logger.info("%s", "   - Reducing max_depth ceiling: 50 -> 30")
+            logger.info("%s", "   - Increasing min_samples_leaf floor: 1 -> 2")
+            logger.info("%s", "   - Forcing bootstrap=True for better generalization")
             rf_search_space_constrained = True
 
         rf_model = tune_random_forest_model(
@@ -3505,17 +3649,17 @@ def train_and_validate_models(stock_symbol, x_train, x_val, x_test, y_train_scal
         if rf_previous_hyperparams is not None:
             if are_hyperparameters_identical(rf_current_hyperparams, rf_previous_hyperparams):
                 rf_identical_count += 1
-                print(f"\n[WARN] WARNING: Identical hyperparameters found ({rf_identical_count} consecutive)")
+                logger.warning("%s", f"\n[WARN] WARNING: Identical hyperparameters found ({rf_identical_count} consecutive)")
                 
                 if rf_identical_count >= 3:
-                    print("\n[STOP] EARLY STOPPING TRIGGERED: Random Forest")
-                    print("   Reason: Hyperparameter search converged to same solution 3 times")
-                    print("   This indicates the model cannot improve further with current data")
-                    print("   Recommendations:")
-                    print("     - Collect more training data")
-                    print("     - Improve feature engineering")
-                    print("     - Consider simpler model architecture")
-                    print("   Accepting current model as final.")
+                    logger.info("%s", "\n[STOP] EARLY STOPPING TRIGGERED: Random Forest")
+                    logger.info("%s", "   Reason: Hyperparameter search converged to same solution 3 times")
+                    logger.info("%s", "   This indicates the model cannot improve further with current data")
+                    logger.info("%s", "   Recommendations:")
+                    logger.info("%s", "     - Collect more training data")
+                    logger.info("%s", "     - Improve feature engineering")
+                    logger.info("%s", "     - Consider simpler model architecture")
+                    logger.info("%s", "   Accepting current model as final.")
                     training_history['early_stopping_triggered']['random_forest'] = {
                         'attempt': rf_attempt + 1,
                         'reason': 'identical_hyperparameters',
@@ -3528,29 +3672,29 @@ def train_and_validate_models(stock_symbol, x_train, x_val, x_test, y_train_scal
         rf_previous_hyperparams = rf_current_hyperparams.copy()
 
         if not rf_overfitted:
-            print(f"[OK] Random Forest model accepted after {rf_attempt + 1} attempt(s)")
+            logger.info("%s", f"[OK] Random Forest model accepted after {rf_attempt + 1} attempt(s)")
             break
         elif rf_attempt < max_retrains - 1:
             if rf_attempt == 0:
                 try:
                     from db_interactions import invalidate_hyperparameters
                     invalidate_hyperparameters(ticker=stock_symbol, model_type='rf')
-                    print("[CACHE] Invalidated bad RF cached hyperparameters")
+                    logger.info("%s", "[CACHE] Invalidated bad RF cached hyperparameters")
                 except ImportError:
                     pass
-            print("[WARN] Retraining Random Forest with adjusted hyperparameters...")
+            logger.warning("%s", "[WARN] Retraining Random Forest with adjusted hyperparameters...")
             if not rf_search_space_constrained:
-                print(f"   Strategy: Increasing trials: {rf_trials} -> {rf_trials + rf_retrain_increment}")
+                logger.info("%s", f"   Strategy: Increasing trials: {rf_trials} -> {rf_trials + rf_retrain_increment}")
                 rf_trials += rf_retrain_increment
             else:
-                print(f"   Strategy: Using constrained search space with {rf_trials} trials")
+                logger.info("%s", f"   Strategy: Using constrained search space with {rf_trials} trials")
         else:
-            print("[WARN] Random Forest reached maximum retrain attempts. Accepting current model.")
+            logger.warning("%s", "[WARN] Random Forest reached maximum retrain attempts. Accepting current model.")
 
     # ===== XGBOOST TRAINING LOOP =====
-    print("\n" + "="*60)
-    print("[XGB] STARTING XGBOOST MODEL TRAINING")
-    print("="*60)
+    logger.info("%s", "\n" + "="*60)
+    logger.info("%s", "[XGB] STARTING XGBOOST MODEL TRAINING")
+    logger.info("%s", "="*60)
     
     xgb_previous_hyperparams = None
     xgb_identical_count = 0
@@ -3558,15 +3702,15 @@ def train_and_validate_models(stock_symbol, x_train, x_val, x_test, y_train_scal
     xgb_search_space_constrained = False
 
     for xgb_attempt in range(max_retrains):
-        print(f"\n[DATA] XGBoost Training Attempt {xgb_attempt + 1}/{max_retrains}")
+        logger.info("%s", f"\n[DATA] XGBoost Training Attempt {xgb_attempt + 1}/{max_retrains}")
         
         # Constrain search space if overfitting detected in previous attempts
         if xgb_attempt > 0 and xgb_overfitted and not xgb_search_space_constrained:
-            print("\n[TUNE] APPLYING SEARCH SPACE CONSTRAINTS (overfitting detected)")
-            print("   - Reducing max_depth ceiling: 15 -> 10")
-            print("   - Increasing min_child_weight floor: 1 -> 3")
-            print("   - Strengthening regularization (alpha, lambda)")
-            print("   - Narrowing subsample/colsample ranges")
+            logger.info("%s", "\n[TUNE] APPLYING SEARCH SPACE CONSTRAINTS (overfitting detected)")
+            logger.info("%s", "   - Reducing max_depth ceiling: 15 -> 10")
+            logger.info("%s", "   - Increasing min_child_weight floor: 1 -> 3")
+            logger.info("%s", "   - Strengthening regularization (alpha, lambda)")
+            logger.info("%s", "   - Narrowing subsample/colsample ranges")
             xgb_search_space_constrained = True
 
         xgb_model = tune_xgboost_model(
@@ -3613,17 +3757,17 @@ def train_and_validate_models(stock_symbol, x_train, x_val, x_test, y_train_scal
         if xgb_previous_hyperparams is not None:
             if are_hyperparameters_identical(xgb_current_hyperparams, xgb_previous_hyperparams):
                 xgb_identical_count += 1
-                print(f"\n[WARN] WARNING: Identical hyperparameters found ({xgb_identical_count} consecutive)")
+                logger.warning("%s", f"\n[WARN] WARNING: Identical hyperparameters found ({xgb_identical_count} consecutive)")
                 
                 if xgb_identical_count >= 3:
-                    print("\n[STOP] EARLY STOPPING TRIGGERED: XGBoost")
-                    print("   Reason: Hyperparameter search converged to same solution 3 times")
-                    print("   This indicates the model cannot improve further with current data")
-                    print("   Recommendations:")
-                    print("     - Collect more training data")
-                    print("     - Improve feature engineering")
-                    print("     - Consider simpler model architecture")
-                    print("   Accepting current model as final.")
+                    logger.info("%s", "\n[STOP] EARLY STOPPING TRIGGERED: XGBoost")
+                    logger.info("%s", "   Reason: Hyperparameter search converged to same solution 3 times")
+                    logger.info("%s", "   This indicates the model cannot improve further with current data")
+                    logger.info("%s", "   Recommendations:")
+                    logger.info("%s", "     - Collect more training data")
+                    logger.info("%s", "     - Improve feature engineering")
+                    logger.info("%s", "     - Consider simpler model architecture")
+                    logger.info("%s", "   Accepting current model as final.")
                     training_history['early_stopping_triggered']['xgboost'] = {
                         'attempt': xgb_attempt + 1,
                         'reason': 'identical_hyperparameters',
@@ -3636,29 +3780,29 @@ def train_and_validate_models(stock_symbol, x_train, x_val, x_test, y_train_scal
         xgb_previous_hyperparams = xgb_current_hyperparams.copy()
 
         if not xgb_overfitted:
-            print(f"[OK] XGBoost model accepted after {xgb_attempt + 1} attempt(s)")
+            logger.info("%s", f"[OK] XGBoost model accepted after {xgb_attempt + 1} attempt(s)")
             break
         elif xgb_attempt < max_retrains - 1:
             if xgb_attempt == 0:
                 try:
                     from db_interactions import invalidate_hyperparameters
                     invalidate_hyperparameters(ticker=stock_symbol, model_type='xgb')
-                    print("[CACHE] Invalidated bad XGBoost cached hyperparameters")
+                    logger.info("%s", "[CACHE] Invalidated bad XGBoost cached hyperparameters")
                 except ImportError:
                     pass
-            print("[WARN] Retraining XGBoost with adjusted hyperparameters...")
+            logger.warning("%s", "[WARN] Retraining XGBoost with adjusted hyperparameters...")
             if not xgb_search_space_constrained:
-                print(f"   Strategy: Increasing trials: {xgb_trials} -> {xgb_trials + xgb_retrain_increment}")
+                logger.info("%s", f"   Strategy: Increasing trials: {xgb_trials} -> {xgb_trials + xgb_retrain_increment}")
                 xgb_trials += xgb_retrain_increment
             else:
-                print(f"   Strategy: Using constrained search space with {xgb_trials} trials")
+                logger.info("%s", f"   Strategy: Using constrained search space with {xgb_trials} trials")
         else:
-            print("[WARN] XGBoost reached maximum retrain attempts. Accepting current model.")
+            logger.warning("%s", "[WARN] XGBoost reached maximum retrain attempts. Accepting current model.")
 
     # ===== RIDGE REGRESSION TRAINING =====
-    print("\n" + "="*60)
-    print(f"[RIDGE] TRAINING RIDGE REGRESSION for {stock_symbol}")
-    print("="*60)
+    logger.info("%s", "\n" + "="*60)
+    logger.info("%s", f"[RIDGE] TRAINING RIDGE REGRESSION for {stock_symbol}")
+    logger.info("%s", "="*60)
     ridge_model = tune_ridge_model(
         stock_symbol, x_train_df, y_train_unscaled_series,
         x_val_df, y_val_unscaled_series,
@@ -3678,12 +3822,12 @@ def train_and_validate_models(stock_symbol, x_train, x_val, x_test, y_train_scal
         'val_metrics': ridge_val_metrics,
         'test_metrics': ridge_test_metrics
     }]
-    print(f"[RIDGE] Val MSE: {ridge_val_metrics['mse']:.6f}, R2: {ridge_val_metrics['r2']:.4f}")
+    logger.info("%s", f"[RIDGE] Val MSE: {ridge_val_metrics['mse']:.6f}, R2: {ridge_val_metrics['r2']:.4f}")
 
     # ===== SVR TRAINING =====
-    print("\n" + "="*60)
-    print(f"[SVR] TRAINING SVR for {stock_symbol}")
-    print("="*60)
+    logger.info("%s", "\n" + "="*60)
+    logger.info("%s", f"[SVR] TRAINING SVR for {stock_symbol}")
+    logger.info("%s", "="*60)
     svr_model = tune_svr_model(
         stock_symbol, x_train_df, y_train_unscaled_series,
         x_val_df, y_val_unscaled_series,
@@ -3703,12 +3847,12 @@ def train_and_validate_models(stock_symbol, x_train, x_val, x_test, y_train_scal
         'val_metrics': svr_val_metrics,
         'test_metrics': svr_test_metrics
     }]
-    print(f"[SVR] Val MSE: {svr_val_metrics['mse']:.6f}, R2: {svr_val_metrics['r2']:.4f}")
+    logger.info("%s", f"[SVR] Val MSE: {svr_val_metrics['mse']:.6f}, R2: {svr_val_metrics['r2']:.4f}")
 
     # ===== ENSEMBLE EVALUATION =====
-    print("\n" + "="*60)
-    print("[ENSEMBLE] EVALUATING ENSEMBLE PREDICTIONS")
-    print("="*60)
+    logger.info("%s", "\n" + "="*60)
+    logger.info("%s", "[ENSEMBLE] EVALUATING ENSEMBLE PREDICTIONS")
+    logger.info("%s", "="*60)
 
     # RF and XGBoost predictions (full length, already in UNSCALED space)
     rf_train_pred_full = rf_model.predict(x_train_df.values)
@@ -3740,7 +3884,7 @@ def train_and_validate_models(stock_symbol, x_train, x_val, x_test, y_train_scal
             seq_val_pred = scaler_y.inverse_transform(seq_val_pred_scaled.reshape(-1, 1)).flatten()
             seq_test_pred = scaler_y.inverse_transform(seq_test_pred_scaled.reshape(-1, 1)).flatten()
         else:
-            print("[WARN] scaler_y not provided — ensemble weights may be inaccurate")
+            logger.warning("%s", "[WARN] scaler_y not provided — ensemble weights may be inaccurate")
             seq_train_pred = seq_train_pred_scaled
             seq_val_pred = seq_val_pred_scaled
             seq_test_pred = seq_test_pred_scaled
@@ -3786,12 +3930,12 @@ def train_and_validate_models(stock_symbol, x_train, x_val, x_test, y_train_scal
         ridge_val_mse = mean_squared_error(y_val_aligned, ridge_val_pred)
         svr_val_mse = mean_squared_error(y_val_aligned, svr_val_pred)
 
-        print("\n[DATA] Validation MSE (all in unscaled return space):")
-        print(f"   - {sequence_model_name}: {seq_val_mse:.8f}")
-        print(f"   - Random Forest:        {rf_val_mse:.8f}")
-        print(f"   - XGBoost:              {xgb_val_mse:.8f}")
-        print(f"   - Ridge:                {ridge_val_mse:.8f}")
-        print(f"   - SVR:                  {svr_val_mse:.8f}")
+        logger.info("%s", "\n[DATA] Validation MSE (all in unscaled return space):")
+        logger.info("%s", f"   - {sequence_model_name}: {seq_val_mse:.8f}")
+        logger.info("%s", f"   - Random Forest:        {rf_val_mse:.8f}")
+        logger.info("%s", f"   - XGBoost:              {xgb_val_mse:.8f}")
+        logger.info("%s", f"   - Ridge:                {ridge_val_mse:.8f}")
+        logger.info("%s", f"   - SVR:                  {svr_val_mse:.8f}")
 
         inv_mse_sum = ((1/seq_val_mse) + (1/rf_val_mse) + (1/xgb_val_mse) +
                        (1/ridge_val_mse) + (1/svr_val_mse))
@@ -3827,11 +3971,11 @@ def train_and_validate_models(stock_symbol, x_train, x_val, x_test, y_train_scal
         ridge_val_mse = mean_squared_error(y_val_aligned, ridge_val_pred)
         svr_val_mse = mean_squared_error(y_val_aligned, svr_val_pred)
 
-        print("\n[DATA] Validation MSE (all in unscaled return space):")
-        print(f"   - Random Forest: {rf_val_mse:.8f}")
-        print(f"   - XGBoost:       {xgb_val_mse:.8f}")
-        print(f"   - Ridge:         {ridge_val_mse:.8f}")
-        print(f"   - SVR:           {svr_val_mse:.8f}")
+        logger.info("%s", "\n[DATA] Validation MSE (all in unscaled return space):")
+        logger.info("%s", f"   - Random Forest: {rf_val_mse:.8f}")
+        logger.info("%s", f"   - XGBoost:       {xgb_val_mse:.8f}")
+        logger.info("%s", f"   - Ridge:         {ridge_val_mse:.8f}")
+        logger.info("%s", f"   - SVR:           {svr_val_mse:.8f}")
 
         inv_mse_sum = (1/rf_val_mse) + (1/xgb_val_mse) + (1/ridge_val_mse) + (1/svr_val_mse)
         weights = {
@@ -3854,20 +3998,20 @@ def train_and_validate_models(stock_symbol, x_train, x_val, x_test, y_train_scal
         if remaining_sum > 0:
             for name in weights:
                 weights[name] /= remaining_sum
-        print(f"\n[ENSEMBLE] Zeroed out negligible weights: {zeroed_models}")
+        logger.info("%s", f"\n[ENSEMBLE] Zeroed out negligible weights: {zeroed_models}")
     seq_weight = weights['seq']
     rf_weight = weights['rf']
     xgb_weight = weights['xgb']
     ridge_weight = weights['ridge']
     svr_weight = weights['svr']
 
-    print("\n[DATA] Ensemble Weights (based on validation performance):")
+    logger.info("%s", "\n[DATA] Ensemble Weights (based on validation performance):")
     if use_sequence_model:
-        print(f"   - {sequence_model_name}:         {seq_weight:.6f}")
-    print(f"   - Random Forest: {rf_weight:.6f}")
-    print(f"   - XGBoost:      {xgb_weight:.6f}")
-    print(f"   - Ridge:        {ridge_weight:.6f}")
-    print(f"   - SVR:          {svr_weight:.6f}")
+        logger.info("%s", f"   - {sequence_model_name}:         {seq_weight:.6f}")
+    logger.info("%s", f"   - Random Forest: {rf_weight:.6f}")
+    logger.info("%s", f"   - XGBoost:      {xgb_weight:.6f}")
+    logger.info("%s", f"   - Ridge:        {ridge_weight:.6f}")
+    logger.info("%s", f"   - SVR:          {svr_weight:.6f}")
 
     # Create ensemble predictions (all predictions now in UNSCALED space)
     ensemble_train_pred = rf_weight * rf_train_pred + xgb_weight * xgb_train_pred + ridge_weight * ridge_train_pred + svr_weight * svr_train_pred
@@ -3912,24 +4056,24 @@ def train_and_validate_models(stock_symbol, x_train, x_val, x_test, y_train_scal
     )
 
     # Final summary
-    print("\n" + "="*60)
-    print("[SUMMARY] TRAINING SUMMARY")
-    print("="*60)
+    logger.info("%s", "\n" + "="*60)
+    logger.info("%s", "[SUMMARY] TRAINING SUMMARY")
+    logger.info("%s", "="*60)
     if use_sequence_model:
-        print(f"{sequence_model_name} Training Attempts:          {len(training_history[seq_model_key])}")
-    print(f"Random Forest Training Attempts: {len(training_history['random_forest'])}")
-    print(f"XGBoost Training Attempts:       {len(training_history['xgboost'])}")
-    print(f"Ridge Training Attempts:         {len(training_history['ridge'])}")
-    print(f"SVR Training Attempts:           {len(training_history['svr'])}")
-    print("\n[DATA] FINAL TEST SET PERFORMANCE:")
+        logger.info("%s", f"{sequence_model_name} Training Attempts:          {len(training_history[seq_model_key])}")
+    logger.info("%s", f"Random Forest Training Attempts: {len(training_history['random_forest'])}")
+    logger.info("%s", f"XGBoost Training Attempts:       {len(training_history['xgboost'])}")
+    logger.info("%s", f"Ridge Training Attempts:         {len(training_history['ridge'])}")
+    logger.info("%s", f"SVR Training Attempts:           {len(training_history['svr'])}")
+    logger.info("%s", "\n[DATA] FINAL TEST SET PERFORMANCE:")
     if use_sequence_model:
-        print(f"   {sequence_model_name}:         R2={training_history[seq_model_key][-1]['test_metrics']['r2']:.4f}, MSE={training_history[seq_model_key][-1]['test_metrics']['mse']:.6f}")
-    print(f"   Random Forest: R2={training_history['random_forest'][-1]['test_metrics']['r2']:.4f}, MSE={training_history['random_forest'][-1]['test_metrics']['mse']:.6f}")
-    print(f"   XGBoost:      R2={training_history['xgboost'][-1]['test_metrics']['r2']:.4f}, MSE={training_history['xgboost'][-1]['test_metrics']['mse']:.6f}")
-    print(f"   Ridge:        R2={training_history['ridge'][-1]['test_metrics']['r2']:.4f}, MSE={training_history['ridge'][-1]['test_metrics']['mse']:.6f}")
-    print(f"   SVR:          R2={training_history['svr'][-1]['test_metrics']['r2']:.4f}, MSE={training_history['svr'][-1]['test_metrics']['mse']:.6f}")
-    print(f"   [BEST] ENSEMBLE:   R2={ensemble_test_metrics['r2']:.4f}, MSE={ensemble_test_metrics['mse']:.6f}")
-    print("="*60 + "\n")
+        logger.info("%s", f"   {sequence_model_name}:         R2={training_history[seq_model_key][-1]['test_metrics']['r2']:.4f}, MSE={training_history[seq_model_key][-1]['test_metrics']['mse']:.6f}")
+    logger.info("%s", f"   Random Forest: R2={training_history['random_forest'][-1]['test_metrics']['r2']:.4f}, MSE={training_history['random_forest'][-1]['test_metrics']['mse']:.6f}")
+    logger.info("%s", f"   XGBoost:      R2={training_history['xgboost'][-1]['test_metrics']['r2']:.4f}, MSE={training_history['xgboost'][-1]['test_metrics']['mse']:.6f}")
+    logger.info("%s", f"   Ridge:        R2={training_history['ridge'][-1]['test_metrics']['r2']:.4f}, MSE={training_history['ridge'][-1]['test_metrics']['mse']:.6f}")
+    logger.info("%s", f"   SVR:          R2={training_history['svr'][-1]['test_metrics']['r2']:.4f}, MSE={training_history['svr'][-1]['test_metrics']['mse']:.6f}")
+    logger.info("%s", f"   [BEST] ENSEMBLE:   R2={ensemble_test_metrics['r2']:.4f}, MSE={ensemble_test_metrics['mse']:.6f}")
+    logger.info("%s", "="*60 + "\n")
 
     final_decision: dict[str, bool] = {
         'rf_final': not rf_overfitted,
@@ -4054,7 +4198,7 @@ def predict_future_price_changes(ticker, scaler_x, scaler_y, model, selected_fea
             if remaining_sum > 0:
                 for name in weights_dict:
                     weights_dict[name] /= remaining_sum
-            print(f"[ENSEMBLE] Zeroed out negligible weights in prediction: {zeroed_in_pred}")
+            logger.info("%s", f"[ENSEMBLE] Zeroed out negligible weights in prediction: {zeroed_in_pred}")
         seq_weight = weights_dict['seq']
         rf_weight = weights_dict['rf']
         xgb_weight = weights_dict['xgb']
@@ -4062,12 +4206,12 @@ def predict_future_price_changes(ticker, scaler_x, scaler_y, model, selected_fea
         svr_weight = weights_dict['svr']
         
         if sequence_model is not None:
-            print(f"\n[MODEL] Using {sequence_model_type.upper()} as sequence model for predictions")
+            logger.info("%s", f"\n[MODEL] Using {sequence_model_type.upper()} as sequence model for predictions")
         else:
-            print("\n[MODEL] Sequence model DISABLED — using 4-model ensemble (RF+XGB+Ridge+SVR)")
-        print(f"[ENSEMBLE] Weights: {sequence_model_type.upper()}={seq_weight:.6f}, RF={rf_weight:.6f}, XGB={xgb_weight:.6f}, Ridge={ridge_weight:.6f}, SVR={svr_weight:.6f}")
+            logger.info("%s", "\n[MODEL] Sequence model DISABLED — using 4-model ensemble (RF+XGB+Ridge+SVR)")
+        logger.info("%s", f"[ENSEMBLE] Weights: {sequence_model_type.upper()}={seq_weight:.6f}, RF={rf_weight:.6f}, XGB={xgb_weight:.6f}, Ridge={ridge_weight:.6f}, SVR={svr_weight:.6f}")
         if use_mc_dropout:
-            print(f"[MC DROPOUT] Enabled with {mc_iterations} iterations per prediction")
+            logger.info("%s", f"[MC DROPOUT] Enabled with {mc_iterations} iterations per prediction")
 
         # Define dynamic features that need recalculation
         short_term_dynamic_list = [
@@ -4137,12 +4281,12 @@ def predict_future_price_changes(ticker, scaler_x, scaler_y, model, selected_fea
                     x_lstm_array = x_lstm_scaled.values if hasattr(x_lstm_scaled, 'values') else np.array(x_lstm_scaled)
                     
                     if run < 6:
-                        print(f"\n[DEBUG] Historical Prediction {run+1}:")
-                        print("   Using PRE-SCALED test data (no re-scaling needed)")
-                        print(f"   Input shape: {x_lstm_array.shape}")
-                        print(f"   Input mean: {np.mean(x_lstm_array):.4f}, std: {np.std(x_lstm_array):.4f}")
-                        print(f"   Input min: {np.min(x_lstm_array):.4f}, max: {np.max(x_lstm_array):.4f}")
-                        print(f"   Sample features (last row): {x_lstm_array[-1, :5]}")
+                        logger.debug("%s", f"\n[DEBUG] Historical Prediction {run+1}:")
+                        logger.info("%s", "   Using PRE-SCALED test data (no re-scaling needed)")
+                        logger.info("%s", f"   Input shape: {x_lstm_array.shape}")
+                        logger.info("%s", f"   Input mean: {np.mean(x_lstm_array):.4f}, std: {np.std(x_lstm_array):.4f}")
+                        logger.info("%s", f"   Input min: {np.min(x_lstm_array):.4f}, max: {np.max(x_lstm_array):.4f}")
+                        logger.info("%s", f"   Sample features (last row): {x_lstm_array[-1, :5]}")
                     
                     x_lstm_array_np = np.asarray(x_lstm_array)
                     scaled_x_input_seq = x_lstm_array_np.reshape(
@@ -4161,9 +4305,9 @@ def predict_future_price_changes(ticker, scaler_x, scaler_y, model, selected_fea
                     
                     # DEBUG: Show sequence model prediction process
                     if run < 6:
-                        print(f"   {sequence_model_type.upper()} scaled output: {forecast_seq_scaled:.6f}")
-                        print(f"   {sequence_model_type.upper()} unscaled output: {forecast_seq:.6f} ({forecast_seq*100:.3f}%)")
-                        print(f"   scaler_y min: {scaler_y.data_min_}, max: {scaler_y.data_max_}")
+                        logger.info("%s", f"   {sequence_model_type.upper()} scaled output: {forecast_seq_scaled:.6f}")
+                        logger.info("%s", f"   {sequence_model_type.upper()} unscaled output: {forecast_seq:.6f} ({forecast_seq*100:.3f}%)")
+                        logger.info("%s", f"   scaler_y min: {scaler_y.data_min_}, max: {scaler_y.data_max_}")
                 else:
                     forecast_seq = 0.0
 
@@ -4226,22 +4370,22 @@ def predict_future_price_changes(ticker, scaler_x, scaler_y, model, selected_fea
                     for name, (raw, clipped) in clipped_models.items()
                 )
 
-                print(f"\n[PRED] Historical Prediction Day {run+1} ({current_date.strftime('%Y-%m-%d')}):")
+                logger.info("%s", f"\n[PRED] Historical Prediction Day {run+1} ({current_date.strftime('%Y-%m-%d')}):")
                 if sequence_model is not None:
-                    print(f"   {sequence_model_type.upper()}:      {forecast_seq:+.6f} ({forecast_seq*100:+.3f}%)")
-                print(f"   RF:        {forecast_rf:+.6f} ({forecast_rf*100:+.3f}%)")
+                    logger.info("%s", f"   {sequence_model_type.upper()}:      {forecast_seq:+.6f} ({forecast_seq*100:+.3f}%)")
+                logger.info("%s", f"   RF:        {forecast_rf:+.6f} ({forecast_rf*100:+.3f}%)")
                 if forecast_xgb is not None:
-                    print(f"   XGB:       {forecast_xgb:+.6f} ({forecast_xgb*100:+.3f}%)")
+                    logger.info("%s", f"   XGB:       {forecast_xgb:+.6f} ({forecast_xgb*100:+.3f}%)")
                 if ridge_model is not None:
-                    print(f"   Ridge:     {forecast_ridge:+.6f} ({forecast_ridge*100:+.3f}%)")
+                    logger.info("%s", f"   Ridge:     {forecast_ridge:+.6f} ({forecast_ridge*100:+.3f}%)")
                 if svr_model is not None:
-                    print(f"   SVR:       {forecast_svr:+.6f} ({forecast_svr*100:+.3f}%)")
-                print(f"   Ensemble:  {forecast_price_change:+.6f} ({forecast_price_change*100:+.3f}%)")
-                print(f"   Weights:   {weight_str}")
+                    logger.info("%s", f"   SVR:       {forecast_svr:+.6f} ({forecast_svr*100:+.3f}%)")
+                logger.info("%s", f"   Ensemble:  {forecast_price_change:+.6f} ({forecast_price_change*100:+.3f}%)")
+                logger.info("%s", f"   Weights:   {weight_str}")
                 if clipped_str:
-                    print(f"   Clipped:   {clipped_str}")
+                    logger.info("%s", f"   Clipped:   {clipped_str}")
                 if actual_price_change is not None:
-                    print(f"   Actual:    {actual_price_change:+.6f} ({actual_price_change*100:+.3f}%)")
+                    logger.info("%s", f"   Actual:    {actual_price_change:+.6f} ({actual_price_change*100:+.3f}%)")
                     err_parts = [f"RF={abs(forecast_rf-actual_price_change)*100:.3f}%"]
                     if forecast_xgb is not None:
                         err_parts.append(f"XGB={abs(forecast_xgb-actual_price_change)*100:.3f}%")
@@ -4252,10 +4396,10 @@ def predict_future_price_changes(ticker, scaler_x, scaler_y, model, selected_fea
                     if svr_model is not None:
                         err_parts.append(f"SVR={abs(forecast_svr-actual_price_change)*100:.3f}%")
                     err_parts.append(f"Ensemble={abs(forecast_price_change-actual_price_change)*100:.3f}%")
-                    print(f"   Errors:    {', '.join(err_parts)}")
+                    logger.info("%s", f"   Errors:    {', '.join(err_parts)}")
 
                 if model_str and run < 6:
-                    print(f"   Models:    {model_str}")
+                    logger.info("%s", f"   Models:    {model_str}")
 
                 # Update stock_mod_df with predictions
                 stock_mod_df.loc[stock_mod_df["date"] == current_date, "1D"] = forecast_price_change
@@ -4280,17 +4424,36 @@ def predict_future_price_changes(ticker, scaler_x, scaler_y, model, selected_fea
         )
         max_daily_return = pred_cfg.max_daily_return
 
-        # Calculate historical statistics for prediction stabilization (fixes #1-2)
-        historical_returns = stock_df["1D"].dropna()
-        historical_mean = historical_returns.mean()
-        historical_std = historical_returns.std()
-        print("\n[STABILIZATION] Historical return statistics:")
-        print(f"   Mean: {historical_mean*100:.4f}%")
-        print(f"   Std:  {historical_std*100:.4f}%")
-        print("   Using for noise injection and mean reversion constraints.")
+        # Use close-to-close returns, not the 1D column. A mis-scaled 1D series
+        # inflates σ and lets the statistical envelope allow 600%+ 90-day paths.
+        close_stats = historical_close_return_stats(stock_df["close_Price"])
+        historical_mean = close_stats["mean"]
+        historical_std = close_stats["std"]
+        logger.info("%s", "\n[STABILIZATION] Historical close-to-close return statistics:")
+        logger.info("%s", f"   Mean: {historical_mean*100:.4f}%")
+        logger.info("%s", f"   Std:  {historical_std*100:.4f}%")
+        logger.info("%s", f"   Samples: {close_stats['count']}")
+        logger.info(
+            "%s",
+            "   Path cap: z-envelope intersected with ±"
+            f"{float(getattr(pred_cfg, 'max_horizon_return', 0.25))*100:.1f}% "
+            f"over {int(getattr(pred_cfg, 'horizon_return_reference_days', 90))} days.",
+        )
+
+        frozen_features = snapshot_frozen_price_level_features(
+            stock_df.iloc[-1],
+            selected_features_list,
+        )
+        if frozen_features:
+            logger.info(
+                "%s",
+                "[FREEZE] Holding last-actual price-level features for the future window: "
+                + ", ".join(sorted(frozen_features)),
+            )
         
         # Track recent predictions for directional balance
         recent_prediction_values = []
+        forecast_start_price = float(stock_df["close_Price"].iloc[-1])
         
         # Track uncertainty data for each future prediction day
         uncertainty_data = []
@@ -4298,7 +4461,7 @@ def predict_future_price_changes(ticker, scaler_x, scaler_y, model, selected_fea
         per_model_predictions = []
         
         # --- DIAGNOSTIC: Check scaler range vs current data ---
-        print("\n[DIAG] Scaler X selected-feature range check (training min/max vs current values):")
+        logger.info("%s", "\n[DIAG] Scaler X selected-feature range check (training min/max vs current values):")
         exclude_cols_diag = ["date", "name", "date_published", "ticker", "currency", "open_Price", "high_Price", "low_Price", "close_Price", "trade_Volume", "1D", "prediction", "financial_date_used"]
         all_diag_features = [col for col in stock_mod_df.columns if col not in exclude_cols_diag]
         current_row = stock_mod_df.iloc[-1:][all_diag_features].apply(pd.to_numeric, errors='coerce')
@@ -4317,28 +4480,24 @@ def predict_future_price_changes(ticker, scaler_x, scaler_y, model, selected_fea
             for feature_name, scaled_value in drift_summary['severe_out_of_range']
         ]
         if severe_out_of_range_features:
-            print(
-                f"   [WARN] {len(severe_out_of_range_features)} selected features exceed clip band [-1,2]:"
-            )
+            logger.warning("%s", f"   [WARN] {len(severe_out_of_range_features)} selected features exceed clip band [-1,2]:")
             for feat_name, scaled_val, raw_val in sorted(severe_out_of_range_features, key=lambda x: abs(x[1]), reverse=True)[:15]:
-                print(f"      {feat_name}: scaled={scaled_val:.3f}  raw={raw_val:.2f}")
+                logger.info("%s", f"      {feat_name}: scaled={scaled_val:.3f}  raw={raw_val:.2f}")
         elif mild_out_of_range_features:
-            print(
-                f"   [INFO] {len(mild_out_of_range_features)} selected features are outside training [0,1] range "
-                "but still within the runtime clip band [-1,2]."
-            )
+            logger.info("%s", f"   [INFO] {len(mild_out_of_range_features)} selected features are outside training [0,1] range "
+                "but still within the runtime clip band [-1,2].")
             for feat_name, scaled_val, raw_val in sorted(mild_out_of_range_features, key=lambda x: abs(x[1]), reverse=True)[:15]:
-                print(f"      {feat_name}: scaled={scaled_val:.3f}  raw={raw_val:.2f}")
+                logger.info("%s", f"      {feat_name}: scaled={scaled_val:.3f}  raw={raw_val:.2f}")
         else:
-            print(f"   [OK] All {drift_summary['feature_count']} selected features within scaler range")
-        print()
+            logger.info("%s", f"   [OK] All {drift_summary['feature_count']} selected features within scaler range")
+        logger.info("")
 
         for run in range(prediction_days):
-            print("stock_mod_df before prediction:\n", stock_mod_df.tail(3))
+            logger.info("%s", (' ').join(str(_a) for _a in ("stock_mod_df before prediction:\n", stock_mod_df.tail(3),)))
             future_df = stock_mod_df.iloc[-1].copy().to_frame().transpose()
             future_day = pd.to_datetime(stock_mod_df.iloc[-1]["date"]) + relativedelta(days=1)
             # print every column name in future_df
-            # print("Columns in future_df:", future_df.columns.tolist())
+            # logger.info("%s", (' ').join(str(_a) for _a in ("Columns in future_df:", future_df.columns.tolist(),)))
 
             # Skip weekends
             while future_day.weekday() >= 5: # 5=Sat, 6=Sun
@@ -4358,11 +4517,15 @@ def predict_future_price_changes(ticker, scaler_x, scaler_y, model, selected_fea
                     future_df[fundamental_feature] = real_value * decay_factor
 
             # --- Recalculate dynamic features ---
+            apply_frozen_price_level_features(future_df, frozen_features)
             for feature in short_term_dynamic_list:
                 if feature not in selected_features_list:
                     continue
+                if feature in frozen_features:
+                    future_df[feature] = frozen_features[feature]
+                    continue
 
-                # print(f"[CALC] Recalculating feature: {feature}")
+                # logger.info("%s", f"[CALC] Recalculating feature: {feature}")
                 def get_historical_data(period):
                     return history_cache.get(period, pd.DataFrame())
 
@@ -4700,7 +4863,7 @@ def predict_future_price_changes(ticker, scaler_x, scaler_y, model, selected_fea
                         future_df["volatility_60d"] = returns.std() if len(returns) >= 60 else 0.0
 
                 except (ValueError, KeyError, IndexError, ZeroDivisionError) as e:
-                    print(f"[WARN] Error calculating feature '{feature}': {e}")
+                    logger.warning("%s", f"[WARN] Error calculating feature '{feature}': {e}")
                     # Carry forward the last known value or use 0
                     if feature in stock_mod_df.columns:
                         future_df[feature] = stock_mod_df.iloc[-1][feature]
@@ -4709,15 +4872,15 @@ def predict_future_price_changes(ticker, scaler_x, scaler_y, model, selected_fea
 
             # Convert date to datetime
             future_df["date"] = pd.to_datetime(future_df["date"])
-            # print("future_df:\n", future_df[["date", "close_Price"]])
+            # logger.info("%s", (' ').join(str(_a) for _a in ("future_df:\n", future_df[["date", "close_Price"]],)))
             # print every column name in future_df
-            # print("Columns in future_df:", future_df.columns.tolist())
+            # logger.info("%s", (' ').join(str(_a) for _a in ("Columns in future_df:", future_df.columns.tolist(),)))
 
             # Concat the newly calculated day to historical data
             stock_mod_df = pd.concat([stock_mod_df, future_df], axis=0).reset_index(drop=True)
             # print every column name in stock_mod_df
-            # print("Columns in stock_mod_df:", stock_mod_df.columns.tolist())
-            # print("stock_mod_df after prediction:\n", stock_mod_df[["date", "close_Price"]].tail(3))
+            # logger.info("%s", (' ').join(str(_a) for _a in ("Columns in stock_mod_df:", stock_mod_df.columns.tolist(),)))
+            # logger.info("%s", (' ').join(str(_a) for _a in ("stock_mod_df after prediction:\n", stock_mod_df[["date", "close_Price"]].tail(3),)))
 
             # --- Prepare Input Data for the three models ---
 
@@ -4735,11 +4898,11 @@ def predict_future_price_changes(ticker, scaler_x, scaler_y, model, selected_fea
 
             # Check and handle NaN in sequence model input
             if x_seq_all_features.isnull().any().any():
-                print(f"[WARN] NaN detected in {sequence_model_type.upper()} input at day {run+1}")
+                logger.warning("%s", f"[WARN] NaN detected in {sequence_model_type.upper()} input at day {run+1}")
                 nan_cols = x_seq_all_features.columns[x_seq_all_features.isnull().any()].tolist()
-                print(f"   Columns with NaN: {nan_cols}")
+                logger.info("%s", f"   Columns with NaN: {nan_cols}")
                 # printout the values of the columns with NaN before filling
-                print(x_seq_all_features[nan_cols])
+                logger.info("%s", x_seq_all_features[nan_cols])
                 x_seq_all_features = x_seq_all_features.ffill().bfill().fillna(0)
 
             # Scale ALL features (scaler expects all features it was fitted on)
@@ -4766,9 +4929,9 @@ def predict_future_price_changes(ticker, scaler_x, scaler_y, model, selected_fea
 
             # Check and handle NaN in RF input
             if x_input_rf_all_features.isnull().any().any():
-                print(f"[WARN] NaN detected in RF input at day {run+1}")
+                logger.warning("%s", f"[WARN] NaN detected in RF input at day {run+1}")
                 nan_cols = x_input_rf_all_features.columns[x_input_rf_all_features.isnull().any()].tolist()
-                print(f"   Columns with NaN: {nan_cols}")
+                logger.info("%s", f"   Columns with NaN: {nan_cols}")
                 x_input_rf_all_features = x_input_rf_all_features.ffill().bfill().fillna(0)
 
             # Scale ALL features first, then select the model's features
@@ -4780,7 +4943,7 @@ def predict_future_price_changes(ticker, scaler_x, scaler_y, model, selected_fea
             if run < 3:
                 rf_vals = x_input_rf_df.values.flatten()
                 oor_count = np.sum((rf_vals < -0.1) | (rf_vals > 1.1))
-                print(f"\n[DIAG] Future Day {run+1} RF/XGB input: "
+                logger.info("%s", f"\n[DIAG] Future Day {run+1} RF/XGB input: "
                       f"mean={np.mean(rf_vals):.3f}, min={np.min(rf_vals):.3f}, "
                       f"max={np.max(rf_vals):.3f}, out-of-range={oor_count}/{len(rf_vals)}")
 
@@ -4863,7 +5026,7 @@ def predict_future_price_changes(ticker, scaler_x, scaler_y, model, selected_fea
                     if svr_model is not None and forecast_svr_raw is not None and forecast_svr != forecast_svr_raw:
                         clipped.append(f"SVR: {forecast_svr_raw:+.4f} -> {forecast_svr:+.4f}")
                     if clipped:
-                        print(f"[CLIP] Day {run+1} predictions clipped: {'; '.join(clipped)}")
+                        logger.info("%s", f"[CLIP] Day {run+1} predictions clipped: {'; '.join(clipped)}")
 
                 # ENSEMBLE: Validation MSE-weighted combination of all 5 models
                 raw_ensemble = (
@@ -4889,27 +5052,31 @@ def predict_future_price_changes(ticker, scaler_x, scaler_y, model, selected_fea
                     historical_std,
                     pred_cfg,
                 )
+                forecast_price_change = apply_horizon_shrinkage(
+                    forecast_price_change,
+                    run,
+                    historical_mean,
+                    pred_cfg,
+                )
                 if run < 5 and abs(forecast_price_change - raw_ensemble) > 1e-9:
-                    print(
-                        f"[STABILIZE] Day {run+1}: ensemble adjusted from "
-                        f"{raw_ensemble:+.6f} to {forecast_price_change:+.6f}"
-                    )
+                    logger.info("%s", f"[STABILIZE] Day {run+1}: ensemble adjusted from "
+                        f"{raw_ensemble:+.6f} to {forecast_price_change:+.6f}")
 
                 future_date = future_df["date"].iloc[0]
-                print(f"\n[FORECAST] Future Prediction Day {run+1} ({future_date}):")
+                logger.info("%s", f"\n[FORECAST] Future Prediction Day {run+1} ({future_date}):")
                 if sequence_model is not None:
                     if use_mc_dropout:
-                        print(f"   {sequence_model_type.upper()}:      {forecast_seq:+.6f} ({forecast_seq*100:+.3f}%) ± {forecast_seq_std*100:.3f}% [{forecast_seq_confidence}]")
-                        print(f"       90% CI: [{forecast_seq_ci_low*100:+.3f}%, {forecast_seq_ci_high*100:+.3f}%]")
+                        logger.info("%s", f"   {sequence_model_type.upper()}:      {forecast_seq:+.6f} ({forecast_seq*100:+.3f}%) ± {forecast_seq_std*100:.3f}% [{forecast_seq_confidence}]")
+                        logger.info("%s", f"       90% CI: [{forecast_seq_ci_low*100:+.3f}%, {forecast_seq_ci_high*100:+.3f}%]")
                     else:
-                        print(f"   {sequence_model_type.upper()}:      {forecast_seq:+.6f} ({forecast_seq*100:+.3f}%)")
-                print(f"   RF:        {forecast_rf:+.6f} ({forecast_rf*100:+.3f}%)")
-                print(f"   XGB:       {forecast_xgb:+.6f} ({forecast_xgb*100:+.3f}%)")
+                        logger.info("%s", f"   {sequence_model_type.upper()}:      {forecast_seq:+.6f} ({forecast_seq*100:+.3f}%)")
+                logger.info("%s", f"   RF:        {forecast_rf:+.6f} ({forecast_rf*100:+.3f}%)")
+                logger.info("%s", f"   XGB:       {forecast_xgb:+.6f} ({forecast_xgb*100:+.3f}%)")
                 if ridge_model is not None:
-                    print(f"   Ridge:     {forecast_ridge:+.6f} ({forecast_ridge*100:+.3f}%)")
+                    logger.info("%s", f"   Ridge:     {forecast_ridge:+.6f} ({forecast_ridge*100:+.3f}%)")
                 if svr_model is not None:
-                    print(f"   SVR:       {forecast_svr:+.6f} ({forecast_svr*100:+.3f}%)")
-                print(f"   Ensemble:  {forecast_price_change:+.6f} ({forecast_price_change*100:+.3f}%) [w: {sequence_model_type.upper()}={seq_weight:.2f}, RF={rf_weight:.2f}, XGB={xgb_weight:.2f}, Ridge={ridge_weight:.2f}, SVR={svr_weight:.2f}]")
+                    logger.info("%s", f"   SVR:       {forecast_svr:+.6f} ({forecast_svr*100:+.3f}%)")
+                logger.info("%s", f"   Ensemble:  {forecast_price_change:+.6f} ({forecast_price_change*100:+.3f}%) [w: {sequence_model_type.upper()}={seq_weight:.2f}, RF={rf_weight:.2f}, XGB={xgb_weight:.2f}, Ridge={ridge_weight:.2f}, SVR={svr_weight:.2f}]")
 
                 # Show model agreement/disagreement
                 predictions = [forecast_rf, forecast_xgb]
@@ -4920,7 +5087,7 @@ def predict_future_price_changes(ticker, scaler_x, scaler_y, model, selected_fea
                 if svr_model is not None:
                     predictions.append(forecast_svr)
                 std_dev = np.std(predictions)
-                print(f"   Agreement: std={std_dev:.6f} ({'High' if std_dev < 0.01 else 'Medium' if std_dev < 0.02 else 'Low'} consensus)")
+                logger.info("%s", f"   Agreement: std={std_dev:.6f} ({'High' if std_dev < 0.01 else 'Medium' if std_dev < 0.02 else 'Low'} consensus)")
             else:
                 # XGB unavailable — use whatever models we have
                 forecast_seq = np.clip(forecast_seq, -max_daily_return, max_daily_return)
@@ -4955,26 +5122,30 @@ def predict_future_price_changes(ticker, scaler_x, scaler_y, model, selected_fea
                     historical_std,
                     pred_cfg,
                 )
+                forecast_price_change = apply_horizon_shrinkage(
+                    forecast_price_change,
+                    run,
+                    historical_mean,
+                    pred_cfg,
+                )
                 if run < 5 and abs(forecast_price_change - raw_ensemble) > 1e-9:
-                    print(
-                        f"[STABILIZE] Day {run+1}: ensemble adjusted from "
-                        f"{raw_ensemble:+.6f} to {forecast_price_change:+.6f}"
-                    )
+                    logger.info("%s", f"[STABILIZE] Day {run+1}: ensemble adjusted from "
+                        f"{raw_ensemble:+.6f} to {forecast_price_change:+.6f}")
 
                 future_date = future_df["date"].iloc[0]
                 weight_str = ", ".join(f"{k.upper()}={fb_weights[k]:.2f}" for k in fb_weights)
-                print(f"\n[FORECAST] Future Prediction Day {run+1} ({future_date}): [no-XGB fallback: {weight_str}]")
+                logger.info("%s", f"\n[FORECAST] Future Prediction Day {run+1} ({future_date}): [no-XGB fallback: {weight_str}]")
                 if use_mc_dropout:
-                    print(f"   {sequence_model_type.upper()}:      {forecast_seq:+.6f} ({forecast_seq*100:+.3f}%) ± {forecast_seq_std*100:.3f}% [{forecast_seq_confidence}]")
-                    print(f"       90% CI: [{forecast_seq_ci_low*100:+.3f}%, {forecast_seq_ci_high*100:+.3f}%]")
+                    logger.info("%s", f"   {sequence_model_type.upper()}:      {forecast_seq:+.6f} ({forecast_seq*100:+.3f}%) ± {forecast_seq_std*100:.3f}% [{forecast_seq_confidence}]")
+                    logger.info("%s", f"       90% CI: [{forecast_seq_ci_low*100:+.3f}%, {forecast_seq_ci_high*100:+.3f}%]")
                 else:
-                    print(f"   {sequence_model_type.upper()}:      {forecast_seq:+.6f} ({forecast_seq*100:+.3f}%)")
-                print(f"   RF:        {forecast_rf:+.6f} ({forecast_rf*100:+.3f}%)")
+                    logger.info("%s", f"   {sequence_model_type.upper()}:      {forecast_seq:+.6f} ({forecast_seq*100:+.3f}%)")
+                logger.info("%s", f"   RF:        {forecast_rf:+.6f} ({forecast_rf*100:+.3f}%)")
                 if ridge_model is not None:
-                    print(f"   Ridge:     {forecast_ridge:+.6f} ({forecast_ridge*100:+.3f}%)")
+                    logger.info("%s", f"   Ridge:     {forecast_ridge:+.6f} ({forecast_ridge*100:+.3f}%)")
                 if svr_model is not None:
-                    print(f"   SVR:       {forecast_svr:+.6f} ({forecast_svr*100:+.3f}%)")
-                print(f"   Ensemble:  {forecast_price_change:+.6f} ({forecast_price_change*100:+.3f}%) [w: {weight_str}]")
+                    logger.info("%s", f"   SVR:       {forecast_svr:+.6f} ({forecast_svr*100:+.3f}%)")
+                logger.info("%s", f"   Ensemble:  {forecast_price_change:+.6f} ({forecast_price_change*100:+.3f}%) [w: {weight_str}]")
 
                 predictions = [forecast_seq, forecast_rf]
                 if ridge_model is not None:
@@ -4982,16 +5153,31 @@ def predict_future_price_changes(ticker, scaler_x, scaler_y, model, selected_fea
                 if svr_model is not None:
                     predictions.append(forecast_svr)
                 std_dev = np.std(predictions)
-                print(f"   Agreement: std={std_dev:.6f} ({'High' if std_dev < 0.01 else 'Medium' if std_dev < 0.02 else 'Low'} consensus)")
+                logger.info("%s", f"   Agreement: std={std_dev:.6f} ({'High' if std_dev < 0.01 else 'Medium' if std_dev < 0.02 else 'Low'} consensus)")
 
             # --- Update stock_mod_df with the Ensemble Forecast ---
 
-            # Update the 1D column with the calculated value
-            stock_mod_df.loc[len(stock_mod_df)-1, "1D"] = forecast_price_change
-
             # Update the close_Price column with the calculated value
             prev_price = stock_mod_df.loc[len(stock_mod_df)-2, "close_Price"]
-            new_price = prev_price * (1 + forecast_price_change)
+            path_state = clip_compounded_path(
+                forecast_price_change,
+                start_price=forecast_start_price,
+                previous_price=prev_price,
+                day_index=run,
+                historical_mean=historical_mean,
+                historical_std=historical_std,
+                prediction_config=pred_cfg,
+            )
+            if path_state["capped"]:
+                logger.info(
+                    "%s",
+                    f"[PATH CAP] Day {run+1}: daily return {forecast_price_change:+.6f} "
+                    f"clipped to {path_state['daily_return']:+.6f} to keep the "
+                    "compounded path inside the historical envelope.",
+                )
+            forecast_price_change = path_state["daily_return"]
+            stock_mod_df.loc[len(stock_mod_df)-1, "1D"] = forecast_price_change
+            new_price = path_state["new_price"]
             stock_mod_df.loc[len(stock_mod_df)-1, "close_Price"] = new_price
             recent_prediction_values.append(forecast_price_change)
 
@@ -5018,8 +5204,8 @@ def predict_future_price_changes(ticker, scaler_x, scaler_y, model, selected_fea
             if sequence_model is not None:
                 per_model_entry['price_seq'] = prev_price * (1 + forecast_seq)
             per_model_predictions.append(per_model_entry)
-            # print("Columns in stock_mod_df:", stock_mod_df.columns.tolist())
-            # print("stock_mod_df after prediction:\n", stock_mod_df[["date", "close_Price"]].tail(3))
+            # logger.info("%s", (' ').join(str(_a) for _a in ("Columns in stock_mod_df:", stock_mod_df.columns.tolist(),)))
+            # logger.info("%s", (' ').join(str(_a) for _a in ("stock_mod_df after prediction:\n", stock_mod_df[["date", "close_Price"]].tail(3),)))
 
         # --- Final cleanup ---
         columns_to_convert = stock_mod_df.columns.drop(["date", "ticker", "currency"], errors='ignore').to_list()
@@ -5075,7 +5261,7 @@ def predict_future_price_changes(ticker, scaler_x, scaler_y, model, selected_fea
         return stock_mod_df
 
     except Exception as e:
-        print(f"[ERROR] Prediction failed: {e}")
+        logger.error("%s", f"[ERROR] Prediction failed: {e}")
         import traceback
         traceback.print_exc()
         raise ValueError("The prediction could not be completed. Please check the input data.") from e
@@ -5092,9 +5278,9 @@ def analyze_prediction_performance(stock_df, forecast_df, historical_prediction_
     Returns:
     None (prints analysis)
     """
-    print("\n" + "="*80)
-    print("[ANALYSIS] PREDICTION PERFORMANCE")
-    print("="*80)
+    logger.info("%s", "\n" + "="*80)
+    logger.info("%s", "[ANALYSIS] PREDICTION PERFORMANCE")
+    logger.info("%s", "="*80)
     
     if historical_prediction_count > 0:
         # Get only the historical forecast period, excluding appended future rows.
@@ -5113,18 +5299,18 @@ def analyze_prediction_performance(stock_df, forecast_df, historical_prediction_
             abs_errors = np.abs(errors)
             pct_errors = abs_errors * 100  # Convert to percentage points
             
-            print(f"\n[DATA] Historical Prediction Accuracy (Last {historical_prediction_count} days):")
-            print(f"   Mean Absolute Error:    {np.mean(abs_errors):.6f} ({np.mean(pct_errors):.3f}%)")
-            print(f"   Median Absolute Error:  {np.median(abs_errors):.6f} ({np.median(pct_errors):.3f}%)")
-            print(f"   Std Dev of Errors:      {np.std(errors):.6f}")
-            print(f"   Max Error:              {np.max(abs_errors):.6f} ({np.max(pct_errors):.3f}%)")
-            print(f"   Min Error:              {np.min(abs_errors):.6f} ({np.min(pct_errors):.3f}%)")
+            logger.info("%s", f"\n[DATA] Historical Prediction Accuracy (Last {historical_prediction_count} days):")
+            logger.error("%s", f"   Mean Absolute Error:    {np.mean(abs_errors):.6f} ({np.mean(pct_errors):.3f}%)")
+            logger.error("%s", f"   Median Absolute Error:  {np.median(abs_errors):.6f} ({np.median(pct_errors):.3f}%)")
+            logger.info("%s", f"   Std Dev of Errors:      {np.std(errors):.6f}")
+            logger.error("%s", f"   Max Error:              {np.max(abs_errors):.6f} ({np.max(pct_errors):.3f}%)")
+            logger.error("%s", f"   Min Error:              {np.min(abs_errors):.6f} ({np.min(pct_errors):.3f}%)")
             
             # Direction accuracy (did we predict up/down correctly?)
             predicted_direction = np.sign(predicted_changes)
             actual_direction = np.sign(actual_changes)
             direction_accuracy = np.mean(predicted_direction == actual_direction) * 100
-            print(f"   Direction Accuracy:     {direction_accuracy:.2f}%")
+            logger.info("%s", f"   Direction Accuracy:     {direction_accuracy:.2f}%")
             
             # Compare actual vs predicted prices
             predicted_price_col = "predicted_close_Price" if "predicted_close_Price" in hist_forecast.columns else "close_Price"
@@ -5147,15 +5333,15 @@ def analyze_prediction_performance(stock_df, forecast_df, historical_prediction_
                 price_errors = predicted_prices - actual_prices
                 price_pct_errors = (price_errors / actual_prices) * 100
                 
-                print("\n[PRICE] Price Prediction Accuracy:")
-                print(f"   Mean Price Error:       {np.mean(np.abs(price_errors)):.2f} ({np.mean(np.abs(price_pct_errors)):.2f}%)")
-                print(f"   Median Price Error:     {np.median(np.abs(price_errors)):.2f} ({np.median(np.abs(price_pct_errors)):.2f}%)")
-                print(f"   Max Price Error:        {np.max(np.abs(price_errors)):.2f} ({np.max(np.abs(price_pct_errors)):.2f}%)")
+                logger.info("%s", "\n[PRICE] Price Prediction Accuracy:")
+                logger.error("%s", f"   Mean Price Error:       {np.mean(np.abs(price_errors)):.2f} ({np.mean(np.abs(price_pct_errors)):.2f}%)")
+                logger.error("%s", f"   Median Price Error:     {np.median(np.abs(price_errors)):.2f} ({np.median(np.abs(price_pct_errors)):.2f}%)")
+                logger.error("%s", f"   Max Price Error:        {np.max(np.abs(price_errors)):.2f} ({np.max(np.abs(price_pct_errors)):.2f}%)")
                 
                 # Show day-by-day comparison
-                print("\n[TABLE] Day-by-Day Comparison (Historical):")
-                print(f"{'Date':<12} {'Actual Price':>12} {'Pred Price':>12} {'Error':>10} {'Actual %':>10} {'Pred %':>10}")
-                print("-" * 78)
+                logger.info("%s", "\n[TABLE] Day-by-Day Comparison (Historical):")
+                logger.error("%s", f"{'Date':<12} {'Actual Price':>12} {'Pred Price':>12} {'Error':>10} {'Actual %':>10} {'Pred %':>10}")
+                logger.info("%s", "-" * 78)
                 # Use min_len to ensure we don't exceed array bounds
                 for i in range(min_len):
                     date = hist_actual.iloc[i]["date"].strftime('%Y-%m-%d') if pd.notna(hist_actual.iloc[i]["date"]) else "N/A"
@@ -5164,9 +5350,9 @@ def analyze_prediction_performance(stock_df, forecast_df, historical_prediction_
                     price_err = pred_price - act_price
                     act_change = actual_changes[i] * 100
                     pred_change = predicted_changes[i] * 100
-                    print(f"{date:<12} {act_price:>12.2f} {pred_price:>12.2f} {price_err:>+10.2f} {act_change:>+9.2f}% {pred_change:>+9.2f}%")
+                    logger.info("%s", f"{date:<12} {act_price:>12.2f} {pred_price:>12.2f} {price_err:>+10.2f} {act_change:>+9.2f}% {pred_change:>+9.2f}%")
     
-    print("\n" + "="*80)
+    logger.info("%s", "\n" + "="*80)
 
 def calculate_predicted_profit(forecast_df, prediction_days):
     """
@@ -5189,14 +5375,14 @@ def calculate_predicted_profit(forecast_df, prediction_days):
         predicted_return_df = forecast_df.loc[len(forecast_df)-prediction_days:, "close_Price"]
         predicted_return = ((predicted_return_df.iloc[-1] / predicted_return_df.iloc[0]) - 1) * 100
         if predicted_return > 0:
-            print(f"The prediction expects a profitable return on: {round(predicted_return, 2)}%, over the next {prediction_days} days.")
+            logger.info("%s", f"The prediction expects a profitable return on: {round(predicted_return, 2)}%, over the next {prediction_days} days.")
         elif predicted_return < 0:
-            print(f"The prediction expects a loss of: {round(predicted_return, 2)}%, over the next {prediction_days} days.")
+            logger.info("%s", f"The prediction expects a loss of: {round(predicted_return, 2)}%, over the next {prediction_days} days.")
         else:
-            print(f"The prediction expects no return over the next {prediction_days} days.")
+            logger.info("%s", f"The prediction expects no return over the next {prediction_days} days.")
         return float(predicted_return)
     except ValueError:
-        print(f"The model could not predict an expected return over the next {prediction_days} days.")
+        logger.info("%s", f"The model could not predict an expected return over the next {prediction_days} days.")
         return None
 
 def plot_graph(stock_data_df, forecast_data_df):
@@ -5214,8 +5400,8 @@ def plot_graph(stock_data_df, forecast_data_df):
     - FileNotFoundError: If the graph could not be saved.
     """
 
-    print(stock_data_df["close_Price"])
-    print(forecast_data_df["close_Price"])
+    logger.info("%s", stock_data_df["close_Price"])
+    logger.info("%s", forecast_data_df["close_Price"])
     # Plot the graph
     plt.figure(figsize=(18, 8))
     stock_data_df = stock_data_df.copy()
@@ -5270,7 +5456,7 @@ def main():
     stock_symbols_list = db_interactions.import_ticker_list()
     stock_symbol = stock_symbols_list[0]
     stock_symbol = "A"
-    print(f"Selected stock symbol: {stock_symbol}")
+    logger.info("%s", f"Selected stock symbol: {stock_symbol}")
 
     # Import stock data
     stock_data_df = db_interactions.import_stock_dataset(stock_symbol)
@@ -5318,7 +5504,7 @@ def main():
     prediction_data = x_predictions
 
     max_features = len(x_training_data.columns)
-    print(f"Max features:\n{max_features}")
+    logger.info("%s", f"Max features:\n{max_features}")
     feature_amount = max_features
 
     x_training_dataset, x_val_dataset, x_test_dataset, x_prediction_dataset, \
@@ -5390,17 +5576,17 @@ def main():
     sequence_model_type = models['sequence_model_type']  # 'tcn' or 'lstm'
 
     # Print training history summary
-    print("\n" + "="*60)
-    print("[DATA] COMPLETE TRAINING HISTORY")
-    print("="*60)
+    logger.info("%s", "\n" + "="*60)
+    logger.info("%s", "[DATA] COMPLETE TRAINING HISTORY")
+    logger.info("%s", "="*60)
     seq_model_key = 'tcn' if sequence_model_type == 'tcn' else 'lstm'
     for i, seq_history in enumerate(training_history[seq_model_key]):
-        print(f"\n{sequence_model_type.upper()} Attempt {i+1}:")
-        print(f"  Test MSE: {seq_history['test_metrics']['mse']:.6f}")
-        print(f"  Test R2:  {seq_history['test_metrics']['r2']:.4f}")
+        logger.info("%s", f"\n{sequence_model_type.upper()} Attempt {i+1}:")
+        logger.info("%s", f"  Test MSE: {seq_history['test_metrics']['mse']:.6f}")
+        logger.info("%s", f"  Test R2:  {seq_history['test_metrics']['r2']:.4f}")
 
     for i, _ in enumerate(training_history['random_forest']):
-        print(f"\nRandom Forest Attempt {i+1}:")
+        logger.info("%s", f"\nRandom Forest Attempt {i+1}:")
 
     # Predict the future stock price changes with Monte Carlo Dropout uncertainty
     amount_of_days = time_steps * 3
@@ -5419,9 +5605,9 @@ def main():
         mc_iterations=30  # Number of forward passes per prediction
     )
 
-    print("Forecast DataFrame:")
-    print(forecast_df)
-    print(forecast_df.columns.tolist())
+    logger.info("%s", "Forecast DataFrame:")
+    logger.info("%s", forecast_df)
+    logger.info("%s", forecast_df.columns.tolist())
 
     # Analyze prediction performance
     historical_pred_count = len(x_prediction_dataset_df) \
@@ -5474,7 +5660,7 @@ def main():
     # Calculate the execution time
     end_time = time.time()
     execution_time = end_time - start_time
-    print(f"[TIME] Total execution time: {execution_time:.2f} seconds")
+    logger.info("%s", f"[TIME] Total execution time: {execution_time:.2f} seconds")
 
 
 if __name__ == "__main__":

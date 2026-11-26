@@ -17,9 +17,13 @@ Usage:
     # Predict all stocks that need predictions
     python price_predictor.py
 
+    # Predict only specific tickers (even if a recent forecast already exists)
+    python price_predictor.py --ticker AAPL NOVO-B.CO
+
     # Or import and call programmatically
     from price_predictor import run_predictions
     run_predictions(max_prediction_age_days=1, investment_years=7)
+    run_predictions(tickers=['AAPL'])
 """
 
 import os
@@ -48,6 +52,7 @@ from ml_runtime_loader import create_ml_builder_proxy
 from model_pipeline_preprocessing import prepare_modeling_data
 from pipeline_config import get_gpu_config, get_data_config, get_ml_config, get_pred_config
 from prediction_cache_contract import PredictionCacheContractError, require_prediction_cache
+from prediction_runtime_controls import score_forecast_path
 
 logger = logging.getLogger(__name__)
 
@@ -119,6 +124,46 @@ class TeeLogger:
         return False
 
 
+def _horizon_price_stats(forecast_df, stock_data_df=None):
+    """Summarize the future forecast window, not the full historical frame."""
+    if forecast_df is None or "close_Price" not in forecast_df.columns:
+        return {}
+
+    future_df = forecast_df
+    last_actual_price = None
+    if stock_data_df is not None and "date" in forecast_df.columns and "date" in stock_data_df.columns:
+        forecast_dates = pd.to_datetime(forecast_df["date"], errors="coerce")
+        last_actual_date = pd.to_datetime(stock_data_df["date"], errors="coerce").max()
+        future_df = forecast_df.loc[forecast_dates > last_actual_date]
+        if "close_Price" in stock_data_df.columns:
+            last_actual_price = float(stock_data_df["close_Price"].iloc[-1])
+
+    if future_df.empty:
+        future_df = forecast_df.tail(1)
+
+    stats = {
+        "history_rows": int(len(forecast_df) - len(future_df)),
+        "forecast_rows": int(len(future_df)),
+        "last_actual_price": None if last_actual_price is None else round(last_actual_price, 4),
+        "first_forecast_price": round(float(future_df["close_Price"].iloc[0]), 4),
+        "last_forecast_price": round(float(future_df["close_Price"].iloc[-1]), 4),
+        "min_forecast_price": round(float(future_df["close_Price"].min()), 4),
+        "max_forecast_price": round(float(future_df["close_Price"].max()), 4),
+    }
+    start_price = last_actual_price if last_actual_price else float(future_df["close_Price"].iloc[0])
+    end_price = float(future_df["close_Price"].iloc[-1])
+    if start_price:
+        stats["forecast_return_pct"] = round((end_price / start_price - 1.0) * 100.0, 2)
+    stats.update(
+        score_forecast_path(
+            future_df,
+            last_actual_price=start_price,
+            prediction_config=get_pred_config(),
+        )
+    )
+    return stats
+
+
 def _save_run_summary(summary: dict, ticker_details: dict, log_dir: str):
     """Save a structured JSON summary alongside the raw log."""
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -148,18 +193,21 @@ def _save_run_summary(summary: dict, ticker_details: dict, log_dir: str):
         }
         if res.get("forecast_df") is not None:
             fdf = res["forecast_df"]
-            entry["forecast_rows"] = len(fdf)
-            if "close_Price" in fdf.columns:
-                entry["first_price"] = round(float(fdf["close_Price"].iloc[0]), 4)
-                entry["last_price"] = round(float(fdf["close_Price"].iloc[-1]), 4)
-                entry["min_price"] = round(float(fdf["close_Price"].min()), 4)
-                entry["max_price"] = round(float(fdf["close_Price"].max()), 4)
+            entry["total_rows"] = len(fdf)
+            entry.update(_horizon_price_stats(fdf, res.get("stock_data_df")))
+            # Keep the old keys but point them at the forecast window so a
+            # 15-year history start (~$10 for AAPL) is not mistaken for the path.
+            if "first_forecast_price" in entry:
+                entry["first_price"] = entry.get("last_actual_price") or entry["first_forecast_price"]
+                entry["last_price"] = entry["last_forecast_price"]
+                entry["min_price"] = entry["min_forecast_price"]
+                entry["max_price"] = entry["max_forecast_price"]
         out["tickers"][ticker] = entry
 
     os.makedirs(log_dir, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(out, f, indent=2)
-    print(f"[LOG] Saved JSON summary → {path}")
+    logger.info("%s", f"[LOG] Saved JSON summary → {path}")
 
 
 def configure_gpu():
@@ -187,7 +235,7 @@ def save_prediction_graph(stock_data_df: pd.DataFrame, forecast_df: pd.DataFrame
             bbox_inches="tight", pad_inches=0.5, transparent=False, format="png"
         )
     except FileNotFoundError:
-        print(f"[WARNING] Could not save graph for {stock_name}")
+        logger.warning("%s", f"[WARNING] Could not save graph for {stock_name}")
     finally:
         plt.clf()
         plt.close("all")
@@ -235,6 +283,9 @@ def predict_single_stock(
             validation_size=data_cfg.validation_size,
             test_size=data_cfg.test_size,
             min_rows_floor=data_cfg.min_rows_floor,
+            correlation_threshold=data_cfg.correlation_threshold,
+            outlier_zscore_threshold=data_cfg.outlier_zscore_threshold,
+            validate_contracts=True,
         )
         stock_data_df = prepared_data.stock_data_df
 
@@ -349,9 +400,9 @@ def predict_single_stock(
                         )
                     except DB_EXPORT_RECOVERY_EXCEPTIONS:
                         pass  # Non-critical, skip silently
-            print(f"[DB] Exported predictions for {stock_symbol}")
+            logger.info("%s", f"[DB] Exported predictions for {stock_symbol}")
         except DB_EXPORT_RECOVERY_EXCEPTIONS as db_error:
-            print(f"[WARNING] Could not export predictions to DB: {db_error}")
+            logger.warning("%s", f"[WARNING] Could not export predictions to DB: {db_error}")
 
         try:
             db_interactions.export_monte_carlo_results(
@@ -361,15 +412,37 @@ def predict_single_stock(
                 num_simulations=pred_cfg.sim_amount,
                 starting_price=current_price
             )
-            print(f"[DB] Exported Monte Carlo results for {stock_symbol}")
+            logger.info("%s", f"[DB] Exported Monte Carlo results for {stock_symbol}")
         except DB_EXPORT_RECOVERY_EXCEPTIONS as db_error:
-            print(f"[WARNING] Could not export Monte Carlo to DB: {db_error}")
+            logger.warning("%s", f"[WARNING] Could not export Monte Carlo to DB: {db_error}")
 
         execution_time = time.time() - start_time
+        horizon_stats = _horizon_price_stats(forecast_df, stock_data_df)
+        logger.info(
+            "%s",
+            "[PATH] %s last actual=%.4f → last forecast=%.4f "
+            "(%+.2f%% over %d future days; history_rows=%d; "
+            "short_%dd=%+.4f%% mean_daily=%+.4f%% shape=%s rail=%s eligible=%s score=%s)" % (
+                stock_symbol,
+                horizon_stats.get("last_actual_price") or 0.0,
+                horizon_stats.get("last_forecast_price") or 0.0,
+                horizon_stats.get("forecast_return_pct") or 0.0,
+                horizon_stats.get("forecast_rows") or 0,
+                horizon_stats.get("history_rows") or 0,
+                horizon_stats.get("short_horizon_days") or 0,
+                horizon_stats.get("short_horizon_return_pct") or 0.0,
+                horizon_stats.get("short_horizon_mean_daily_pct") or 0.0,
+                horizon_stats.get("path_shape") or "unknown",
+                horizon_stats.get("pinned_to_rail"),
+                horizon_stats.get("ranking_eligible"),
+                horizon_stats.get("ranking_score"),
+            ),
+        )
 
         return {
             'success': True,
             'forecast_df': forecast_df,
+            'stock_data_df': stock_data_df,
             'mc_day_df': monte_carlo_day_df,
             'mc_year_df': monte_carlo_year_df,
             'error_message': None,
@@ -379,7 +452,7 @@ def predict_single_stock(
 
     except PredictionCacheContractError as e:
         execution_time = time.time() - start_time
-        print(f"[CACHE] {e}")
+        logger.info("%s", f"[CACHE] {e}")
         return {
             'success': False,
             'forecast_df': None,
@@ -393,8 +466,8 @@ def predict_single_stock(
     except Exception as e:
         execution_time = time.time() - start_time
         error_msg = f"{type(e).__name__}: {str(e)}"
-        print(f"[ERROR] Failed predicting {stock_symbol}: {error_msg}")
-        print(traceback.format_exc())
+        logger.error("%s", f"[ERROR] Failed predicting {stock_symbol}: {error_msg}")
+        logger.info("%s", traceback.format_exc())
         return {
             'success': False,
             'forecast_df': None,
@@ -411,7 +484,8 @@ def run_predictions(
     investment_years: int = 7,
     excluded_tickers: Optional[List[str]] = None,
     time_steps: int = None,
-    max_stocks: Optional[int] = None
+    max_stocks: Optional[int] = None,
+    tickers: Optional[List[str]] = None,
 ):
     """
     Main entry point: generate predictions for stocks that need them.
@@ -419,6 +493,8 @@ def run_predictions(
     Strategy:
         1. Find tickers with valid models but no recent predictions → predict those first
         2. Skip tickers that already have fresh predictions
+        3. If ``tickers`` is set, predict only those symbols (explicit request
+           bypasses the freshness skip so a smoke ticker always runs)
     
     Args:
         max_prediction_age_days: Predictions older than this are regenerated (default: 1)
@@ -426,6 +502,7 @@ def run_predictions(
         excluded_tickers: Tickers to skip
         time_steps: Time steps for sequence models (None = use config)
         max_stocks: Maximum number of stocks to predict in this run (None = all)
+        tickers: If set, predict only these symbols (still respects blacklist)
         
     Returns:
         dict with prediction summary
@@ -464,8 +541,14 @@ def run_predictions(
     logger.info("[STATUS] Recently predicted:           %d", len(recently_predicted))
     logger.info("[STATUS] Excluded:                     %d", len(all_excluded))
 
-    # Limit work queue
     work_queue = needs_prediction
+    if tickers:
+        requested = [t.strip() for t in tickers if t and t.strip()]
+        work_queue = [t for t in requested if t not in all_excluded]
+        blocked = [t for t in requested if t in all_excluded]
+        if blocked:
+            logger.info("[INFO] Requested tickers are blacklisted/excluded: %s", ", ".join(blocked))
+        logger.info("[INFO] Ticker filter active: %s", ", ".join(work_queue) or "(none)")
     if max_stocks is not None:
         work_queue = work_queue[:max_stocks]
 
@@ -572,6 +655,13 @@ if __name__ == "__main__":
                         help="Maximum number of stocks to predict in this run")
     parser.add_argument("--time-steps", type=int, default=None,
                         help="Time steps for sequence models (default: from config)")
+    parser.add_argument(
+        "--ticker",
+        nargs="+",
+        metavar="TICKER",
+        help="Predict only these tickers (e.g. --ticker AAPL NOVO-B.CO). "
+             "Explicit tickers run even if a recent prediction already exists.",
+    )
 
     args = parser.parse_args()
 
@@ -585,7 +675,8 @@ if __name__ == "__main__":
             max_prediction_age_days=args.max_age,
             investment_years=args.years,
             time_steps=args.time_steps,
-            max_stocks=args.max_stocks
+            max_stocks=args.max_stocks,
+            tickers=args.ticker,
         )
 
     logger.info("[LOG] Raw log saved → %s", run_log_path)

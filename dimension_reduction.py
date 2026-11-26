@@ -37,6 +37,61 @@ from sklearn.ensemble import RandomForestRegressor
 import db_interactions
 import split_dataset
 
+METADATA_AND_TARGET_COLUMNS = (
+    "date",
+    "name",
+    "date_published",
+    "ticker",
+    "currency",
+    "financial_date_used",
+    "open_Price",
+    "high_Price",
+    "low_Price",
+    "close_Price",
+    "trade_Volume",
+    "1D",
+    "prediction",
+)
+
+
+def _as_feature_frame(data, column_names=None):
+    """Return a DataFrame so callers can use ``iloc`` and column labels."""
+    if isinstance(data, pd.DataFrame):
+        frame = data
+        if column_names is not None and len(column_names) == frame.shape[1]:
+            if not all(isinstance(col, str) for col in frame.columns):
+                frame = frame.copy()
+                frame.columns = list(column_names)
+        return frame
+    frame = pd.DataFrame(data)
+    if column_names is not None and len(column_names) == frame.shape[1]:
+        frame.columns = list(column_names)
+    return frame
+
+
+def _feature_names_for_matrix(x_training_data, dataset_df=None):
+    """Resolve names for the *current* training matrix, not the raw stock frame.
+
+    Correlation filtering drops columns from the scaled train/val/test frames
+    before feature selection. Mapping selected integer positions back onto
+    ``dataset_df`` reintroduces those dropped names (SMA/EMA on AAPL).
+    Prefer the training frame's own columns whenever they are real names.
+    """
+    if isinstance(x_training_data, pd.DataFrame):
+        columns = list(x_training_data.columns)
+        if columns and all(isinstance(col, str) for col in columns):
+            return columns
+
+    if dataset_df is None:
+        width = getattr(x_training_data, "shape", (0, 0))[1]
+        return [str(i) for i in range(width)]
+
+    leftover = list(dataset_df.columns)
+    for column in METADATA_AND_TARGET_COLUMNS:
+        if column in leftover:
+            leftover.remove(column)
+    return leftover
+
 def feature_selection(dimensions, x_training_data, x_val_data, x_test_data, y_training_data, y_val_data, y_test_data, prediction_data, dataset_df):
     """
     Reduce the dataset dimensions with SelectKBest.
@@ -94,17 +149,14 @@ def feature_selection(dimensions, x_training_data, x_val_data, x_test_data, y_tr
     print(f"Shape of test dataset after feature selection: {reduced_test_dataset.shape}")
     print(f"Shape of prediction dataset after feature selection: {reduced_prediction_dataset.shape}")
     
-    # Check the selected features
-    dataset_column_list = dataset_df.columns
-    drop_colum_list = ["date", "ticker", "currency", "open_Price", "high_Price", "low_Price", "close_Price", "trade_Volume", "1D"]
-    for column in drop_colum_list:
-        if column in dataset_column_list:
-            dataset_column_list = dataset_column_list.drop([column])
-
-    selected_features_list = []
-    for i in range(len(selected_features.get_support())):
-        if selected_features.get_support()[i]:
-            selected_features_list.append(dataset_column_list[i])
+    feature_names = _feature_names_for_matrix(x_training_data, dataset_df)
+    support = selected_features.get_support()
+    if len(feature_names) != len(support):
+        raise ValueError(
+            "Feature-name list length does not match the training matrix: "
+            f"names={len(feature_names)}, columns={len(support)}"
+        )
+    selected_features_list = [feature_names[i] for i, kept in enumerate(support) if kept]
 
     print(f"\n[OK] Selected {len(selected_features_list)} features:")
     for i, feature in enumerate(selected_features_list, 1):
@@ -175,12 +227,23 @@ def feature_selection_rf(dimensions, x_training_data, x_val_data, x_test_data, y
         top_indices = np.asarray(positive_ranked_indices[:dimensions], dtype=int)
     else:
         top_indices = np.asarray(ranked_indices[:1], dtype=int)
-    
-    # Transform all datasets using selected features
-    reduced_training_dataset = x_training_data.iloc[:, top_indices].values
-    reduced_val_dataset = x_val_data.iloc[:, top_indices].values
-    reduced_test_dataset = x_test_data.iloc[:, top_indices].values
-    reduced_prediction_dataset = prediction_data.iloc[:, top_indices].values
+
+    feature_names = _feature_names_for_matrix(x_training_data, dataset_df)
+    if len(feature_names) != x_training_data.shape[1]:
+        raise ValueError(
+            "Feature-name list length does not match the training matrix: "
+            f"names={len(feature_names)}, columns={x_training_data.shape[1]}"
+        )
+
+    train_frame = _as_feature_frame(x_training_data, feature_names)
+    val_frame = _as_feature_frame(x_val_data, feature_names)
+    test_frame = _as_feature_frame(x_test_data, feature_names)
+    pred_frame = _as_feature_frame(prediction_data, feature_names)
+
+    reduced_training_dataset = train_frame.iloc[:, top_indices].values
+    reduced_val_dataset = val_frame.iloc[:, top_indices].values
+    reduced_test_dataset = test_frame.iloc[:, top_indices].values
+    reduced_prediction_dataset = pred_frame.iloc[:, top_indices].values
     
     # Print selection results
     print(f"\nShape of training dataset before feature selection: {x_training_data.shape}")
@@ -198,17 +261,8 @@ def feature_selection_rf(dimensions, x_training_data, x_val_data, x_test_data, y
             f"[INFO] Requested {dimensions} features, but only {len(top_indices)} had positive importance. "
             "Dropped zero-importance tail features."
         )
-    
-    # Get feature names
-    # Must match the columns dropped by split_dataset.py (metadata + raw OHLCV + target)
-    dataset_column_list = dataset_df.columns
-    drop_colum_list = ["date", "name", "date_published", "ticker", "currency", "financial_date_used",
-                       "open_Price", "high_Price", "low_Price", "close_Price", "trade_Volume", "1D", "prediction"]
-    for column in drop_colum_list:
-        if column in dataset_column_list:
-            dataset_column_list = dataset_column_list.drop([column])
 
-    selected_features_list = [dataset_column_list[i] for i in top_indices]
+    selected_features_list = [feature_names[i] for i in top_indices]
     
     # Print selected features with their importance scores
     print(f"\n[OK] Selected {len(selected_features_list)} features by importance:")

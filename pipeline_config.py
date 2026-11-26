@@ -183,8 +183,22 @@ class PredictionConfig:
 
     # Prediction noise / uncertainty
     initial_confidence: float = 0.60
-    confidence_decay_per_day: float = 0.003
+    confidence_decay_per_day: float = 0.010
     min_confidence: float = 0.35
+    enable_horizon_shrinkage: bool = True
+    enable_compounded_path_cap: bool = True
+    max_compounded_z: float = 2.5
+    # Hard 90-day (or scaled) return cap that does not depend on historical σ.
+    # The statistical envelope and this cap are intersected; the tighter bound wins.
+    max_horizon_return: float = field(default_factory=lambda: _env_float("MAX_HORIZON_RETURN", 0.25))
+    horizon_return_reference_days: int = field(
+        default_factory=lambda: _env_int("HORIZON_RETURN_REFERENCE_DAYS", 90)
+    )
+    # Short window used for ranking instead of the capped 90-day terminal return.
+    short_horizon_days: int = field(default_factory=lambda: _env_int("SHORT_HORIZON_DAYS", 10))
+    # |90d return| at or above this, on a one-way path, counts as pinned to a rail
+    # (catches the z-envelope at ±20% as well as the ±25% abs cap).
+    rail_pin_return: float = field(default_factory=lambda: _env_float("RAIL_PIN_RETURN", 0.20))
 
     # Directional balance
     max_same_direction_days: int = 5
@@ -208,7 +222,7 @@ class PredictionConfig:
 @dataclass
 class PortfolioConfig:
     default_risk_free_rate: float = 0.04
-    min_portfolio_size: int = 10
+    min_portfolio_size: int = 2
     max_portfolio_size: int = 30
 
 

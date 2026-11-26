@@ -21,11 +21,14 @@ All indicators are shifted by 1 period to avoid look-ahead bias in ML applicatio
 Author: Stock Portfolio Builder
 Last Modified: 2026
 """
+import logging
 import pandas as pd
 import numpy as np
 import pandas_ta as ta
 
 
+
+logger = logging.getLogger(__name__)
 def calculate_period_returns(df: pd.DataFrame, price_col: str = 'close_Price') -> pd.DataFrame:
     """
     Calculate period returns for multiple time horizons.
@@ -469,54 +472,54 @@ def add_all_technical_indicators(df: pd.DataFrame,
         raise ValueError(f"Missing required columns: {missing}")
     
     if verbose:
-        print("Calculating technical indicators...")
+        logger.info("%s", "Calculating technical indicators...")
     
     # Period returns
     df = calculate_period_returns(df)
     if verbose:
-        print("  ✓ Period returns")
+        logger.info("%s", "  ✓ Period returns")
     
     # RSI, MACD, ATR
     df = calculate_rsi_macd_atr(df)
     if verbose:
-        print("  ✓ RSI, MACD, ATR")
+        logger.info("%s", "  ✓ RSI, MACD, ATR")
     
     # Volume indicators
     df = calculate_volume_indicators(df)
     if verbose:
-        print("  ✓ Volume indicators")
+        logger.info("%s", "  ✓ Volume indicators")
     
     # Volatility (skip for indices)
     if not is_index:
         df = calculate_volatility(df)
         if verbose:
-            print("  ✓ Volatility")
+            logger.info("%s", "  ✓ Volatility")
     
     # Moving averages
     df = calculate_moving_averages(df)
     if verbose:
-        print("  ✓ Moving averages")
+        logger.info("%s", "  ✓ Moving averages")
     
     # Standard deviation
     df = calculate_standard_deviation(df)
     if verbose:
-        print("  ✓ Standard deviation")
+        logger.info("%s", "  ✓ Standard deviation")
     
     # Bollinger Bands
     df = calculate_bollinger_bands(df)
     if verbose:
-        print("  ✓ Bollinger Bands")
+        logger.info("%s", "  ✓ Bollinger Bands")
     
     # Momentum
     df = calculate_momentum(df)
     if verbose:
-        print("  ✓ Momentum")
+        logger.info("%s", "  ✓ Momentum")
     
     # Relativize price-level features to make them stationary.
     # MUST be last: it depends on every prior .shift(1) already being applied.
     df = relativize_price_level_features(df)
     if verbose:
-        print("  ✓ Relativized price-level features (stationary)")
+        logger.info("%s", "  ✓ Relativized price-level features (stationary)")
     
     return df
 
@@ -606,8 +609,8 @@ def calculate_beta(stock_df: pd.DataFrame, index_df: pd.DataFrame,
 
 if __name__ == "__main__":
     # Demo with sample data
-    print("Technical Indicators Module - Demo")
-    print("-" * 40)
+    logger.info("%s", "Technical Indicators Module - Demo")
+    logger.info("%s", "-" * 40)
     
     # Create sample data
     dates = pd.date_range(start='2020-01-01', periods=300, freq='D')
@@ -626,7 +629,7 @@ if __name__ == "__main__":
     # Calculate all indicators
     result_df = add_all_technical_indicators(sample_df)
     
-    print(f"\nResult DataFrame shape: {result_df.shape}")
-    print(f"Columns: {list(result_df.columns)}")
-    print(f"\nSample of last 5 rows:")
-    print(result_df.tail())
+    logger.info("%s", f"\nResult DataFrame shape: {result_df.shape}")
+    logger.info("%s", f"Columns: {list(result_df.columns)}")
+    logger.info("%s", f"\nSample of last 5 rows:")
+    logger.info("%s", result_df.tail())

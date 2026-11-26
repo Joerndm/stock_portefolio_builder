@@ -175,6 +175,48 @@ class TestFeatureSelectionRF(unittest.TestCase):
         self.assertEqual(x_pred_reduced.shape[1], 3)
         self.assertEqual(features, ['feature_0', 'feature_1', 'feature_2'])
 
+    @patch('dimension_reduction.RandomForestRegressor')
+    def test_rf_feature_names_follow_filtered_training_columns(self, mock_rf_cls):
+        """Names must come from the filtered train matrix, not raw dataset_df."""
+
+        class MockRFSelector:
+            feature_importances_ = np.array([0.2, 0.5, 0.3])
+
+            def fit(self, x_data, y_data):
+                return self
+
+        mock_rf_cls.return_value = MockRFSelector()
+
+        x_train = pd.DataFrame(
+            np.random.randn(40, 3),
+            columns=['rsi_14', 'macd', 'volume_ema_20'],
+        )
+        x_val = pd.DataFrame(np.random.randn(8, 3), columns=x_train.columns)
+        x_test = pd.DataFrame(np.random.randn(8, 3), columns=x_train.columns)
+        x_pred = pd.DataFrame(np.random.randn(4, 3), columns=x_train.columns)
+        raw_df = pd.DataFrame(
+            columns=[
+                'date', 'ticker', 'close_Price', 'sma_5', 'sma_20', 'sma_120',
+                'rsi_14', 'macd', 'volume_ema_20',
+            ]
+        )
+
+        _, _, _, _, _, features = dimension_reduction.feature_selection_rf(
+            2,
+            x_train,
+            x_val,
+            x_test,
+            pd.Series(np.random.randn(40)),
+            pd.Series(np.random.randn(8)),
+            pd.Series(np.random.randn(8)),
+            x_pred,
+            raw_df,
+        )
+
+        self.assertEqual(features, ['macd', 'volume_ema_20'])
+        self.assertNotIn('sma_5', features)
+        self.assertNotIn('sma_120', features)
+
 
 class TestPCADatasetTransformation(unittest.TestCase):
     """Test suite for pca_dataset_transformation function"""

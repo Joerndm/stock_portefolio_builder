@@ -29,6 +29,7 @@ from portfolio_config import (
     VOLATILITY_CAPS, DEFAULT_RISK_FREE_RATE,
     STRATEGY_LABELS, STRATEGY_DESCRIPTIONS,
     COUNTRY_RISK_FREE_RATES, COUNTRY_NAMES, get_risk_free_rate,
+    max_weight_for_universe,
 )
 
 # ─── Page header ─────────────────────────────────────────────────────
@@ -68,8 +69,8 @@ with st.sidebar:
 
     portfolio_size = st.slider(
         "Portfolio Size (stocks)",
-        min_value=10, max_value=30, value=25,
-        help="Number of stocks in the portfolio"
+        min_value=2, max_value=30, value=25,
+        help="Number of stocks in the portfolio. Use 4–10 for a small scored cohort."
     )
 
     max_pred_age = st.slider(
@@ -143,12 +144,15 @@ if pred_tickers:
             summary = gui_data.get_prediction_summary(ticker, max_age_days=max_pred_age)
             if summary and summary.get('horizons'):
                 best = max(summary['horizons'], key=lambda h: h.get('prediction_horizon_days', 0))
+                path = summary.get('path_score') or {}
                 preview_data.append({
                     'Ticker': ticker,
                     'Pred. Date': summary.get('prediction_date', ''),
                     'Price': f"{summary.get('current_price', 0):.2f}",
-                    'Horizon (days)': best.get('prediction_horizon_days', ''),
-                    'Pred. Return': f"{best.get('predicted_return', 0):.2%}" if best.get('predicted_return') else '',
+                    'Eligible': 'yes' if path.get('ranking_eligible', True) else 'no',
+                    'Shape': path.get('path_shape', ''),
+                    'Rank score': path.get('ranking_score', ''),
+                    '90d %': path.get('forecast_return_pct', ''),
                     'Model': best.get('model_type', ''),
                 })
         if preview_data:
@@ -225,8 +229,7 @@ if st.button("🚀 Build Optimized Portfolio", type="primary", use_container_wid
             # Step 4: Efficient frontier
             import efficient_frontier
             vol_cap = profile.get_volatility_cap()
-            max_weight = min(0.25, 1.0 / max(len(historical_prices.columns) * 0.5, 1))
-            max_weight = max(max_weight, 0.05)
+            max_weight = max_weight_for_universe(len(historical_prices.columns))
 
             ef_result = efficient_frontier.optimize_portfolio(
                 price_df=historical_prices,

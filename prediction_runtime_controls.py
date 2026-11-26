@@ -20,6 +20,267 @@ RETURN_FEATURE_PERIODS = {
     "5Y": (1260, "6y"),
 }
 
+# Price-level features that scale with the predicted close. Recalculating them
+# on a recursive path creates a self-reinforcing drift (ASML 1634 → 11583).
+# Freeze the last *actual* values for the future window; keep updating returns,
+# RSI/MACD, and return-based volatility.
+PRICE_LEVEL_FEATURES = frozenset({
+    "sma_5", "sma_20", "sma_40", "sma_120", "sma_200",
+    "ema_5", "ema_20", "ema_40", "ema_120", "ema_200",
+    "std_Div_5", "std_Div_20", "std_Div_40", "std_Div_120", "std_Div_200",
+    "bollinger_Band_5_2STD", "bollinger_Band_20_2STD", "bollinger_Band_40_2STD",
+    "bollinger_Band_120_2STD", "bollinger_Band_200_2STD",
+    "atr_14", "ATR_14", "vwap",
+    "p_s", "p_e", "p_b", "p_fcf",
+})
+
+
+def historical_close_return_stats(close_prices) -> dict[str, float]:
+    """Mean/std of close-to-close simple returns. Ignores a possibly-mis-scaled 1D column."""
+    closes = pd.to_numeric(pd.Series(close_prices), errors="coerce").dropna()
+    returns = closes.pct_change().replace([np.inf, -np.inf], np.nan).dropna()
+    if returns.empty:
+        return {"mean": 0.0, "std": 0.0, "count": 0}
+    return {
+        "mean": float(returns.mean()),
+        "std": float(returns.std(ddof=1)) if len(returns) > 1 else 0.0,
+        "count": int(len(returns)),
+    }
+
+
+def snapshot_frozen_price_level_features(
+    source_row,
+    selected_features: Sequence[str] | None = None,
+) -> dict[str, float]:
+    """Capture last-actual values for price-level features that must not recurse."""
+    if source_row is None:
+        return {}
+    if isinstance(source_row, pd.DataFrame):
+        if source_row.empty:
+            return {}
+        source_row = source_row.iloc[-1]
+
+    selected = set(selected_features) if selected_features is not None else None
+    frozen: dict[str, float] = {}
+    for feature in PRICE_LEVEL_FEATURES:
+        if selected is not None and feature not in selected:
+            continue
+        if feature not in source_row.index:
+            continue
+        value = pd.to_numeric(source_row[feature], errors="coerce")
+        if pd.isna(value):
+            continue
+        frozen[feature] = float(value)
+    return frozen
+
+
+def apply_frozen_price_level_features(future_df: pd.DataFrame, frozen_features: Mapping[str, float]) -> pd.DataFrame:
+    """Overwrite price-level columns on the next forecast row with the frozen snapshot."""
+    if future_df is None or future_df.empty or not frozen_features:
+        return future_df
+    for feature, value in frozen_features.items():
+        future_df[feature] = value
+    return future_df
+
+
+def _almost_equal(left: float, right: float, rel: float = 1e-4) -> bool:
+    scale = max(abs(left), abs(right), 1e-12)
+    return abs(left - right) <= rel * scale
+
+
+def score_forecast_path(
+    future_df: pd.DataFrame,
+    *,
+    last_actual_price: float | None,
+    prediction_config=None,
+) -> dict[str, object]:
+    """Score the future window for ranking; flag paths that sat on a cap rail.
+
+    ``forecast_return_pct`` is kept as a diagnostic. Ranking should use
+    ``ranking_score`` (mean daily return over the first ``short_horizon_days``)
+    and skip names with ``pinned_to_rail``.
+    """
+    empty = {
+        "short_horizon_days": 0,
+        "short_horizon_return_pct": None,
+        "short_horizon_mean_daily_pct": None,
+        "path_monotonic": False,
+        "path_shape": "unknown",
+        "pinned_to_abs_cap": False,
+        "pinned_to_rail": False,
+        "ranking_eligible": False,
+        "ranking_score": None,
+    }
+    if future_df is None or future_df.empty or "close_Price" not in future_df.columns:
+        return empty
+
+    prices = pd.to_numeric(future_df["close_Price"], errors="coerce").dropna()
+    if prices.empty:
+        return empty
+
+    start = float(last_actual_price) if last_actual_price else float(prices.iloc[0])
+    if start <= 0:
+        return empty
+
+    first = float(prices.iloc[0])
+    last = float(prices.iloc[-1])
+    low = float(prices.min())
+    high = float(prices.max())
+    horizon_return = last / start - 1.0
+    forecast_return_pct = round(horizon_return * 100.0, 2)
+
+    monotonic_up = _almost_equal(low, first) and _almost_equal(high, last)
+    monotonic_down = _almost_equal(high, first) and _almost_equal(low, last)
+    path_monotonic = bool(monotonic_up or monotonic_down)
+    if monotonic_up:
+        path_shape = "one_way_up"
+    elif monotonic_down:
+        path_shape = "one_way_down"
+    else:
+        path_shape = "two_way"
+
+    max_horizon_return = float(getattr(prediction_config, "max_horizon_return", 0.25) or 0.25)
+    rail_pin_return = float(getattr(prediction_config, "rail_pin_return", 0.20) or 0.20)
+    pinned_to_abs_cap = abs(horizon_return) + 1e-6 >= max_horizon_return
+    pinned_to_rail = bool(
+        pinned_to_abs_cap or (path_monotonic and abs(horizon_return) + 1e-6 >= rail_pin_return)
+    )
+    if pinned_to_rail and monotonic_up:
+        path_shape = "pinned_up"
+    elif pinned_to_rail and monotonic_down:
+        path_shape = "pinned_down"
+
+    short_days = int(getattr(prediction_config, "short_horizon_days", 10) or 10)
+    short_days = max(1, min(short_days, len(prices)))
+    short_prices = prices.iloc[:short_days]
+    short_horizon_return = float(short_prices.iloc[-1]) / start - 1.0
+
+    if "1D" in future_df.columns:
+        daily = pd.to_numeric(future_df["1D"].iloc[:short_days], errors="coerce").dropna()
+    else:
+        daily = pd.concat(
+            [pd.Series([first / start - 1.0]), short_prices.pct_change().iloc[1:]],
+            ignore_index=True,
+        ).replace([np.inf, -np.inf], np.nan).dropna()
+    mean_daily = float(daily.mean()) if len(daily) else 0.0
+
+    return {
+        "short_horizon_days": short_days,
+        "short_horizon_return_pct": round(short_horizon_return * 100.0, 4),
+        "short_horizon_mean_daily_pct": round(mean_daily * 100.0, 4),
+        "path_monotonic": path_monotonic,
+        "path_shape": path_shape,
+        "pinned_to_abs_cap": pinned_to_abs_cap,
+        "pinned_to_rail": pinned_to_rail,
+        "ranking_eligible": not pinned_to_rail,
+        "ranking_score": round(mean_daily * 100.0, 4),
+        "forecast_return_pct": forecast_return_pct,
+    }
+
+
+def path_score_from_horizons(
+    horizons: Sequence[Mapping],
+    *,
+    current_price: float | None,
+    prediction_config=None,
+) -> dict[str, object]:
+    """Rebuild the ranking/pin flags from stored 30/60/90/252 snapshot rows.
+
+    Portfolio construction only sees ``stock_prediction_extended``, not the
+    prediction-log JSON. Prefer ``model_type=ensemble`` rows when both
+    ensemble and per-model snapshots exist.
+    """
+    empty = score_forecast_path(pd.DataFrame(), last_actual_price=None)
+    if not horizons:
+        return empty
+
+    records = [dict(row) for row in horizons]
+    ensemble_rows = [
+        row for row in records
+        if str(row.get("model_type") or "ensemble").strip().lower() == "ensemble"
+    ]
+    chosen = ensemble_rows or records
+
+    by_horizon: dict[int, Mapping] = {}
+    for row in chosen:
+        try:
+            horizon = int(row.get("prediction_horizon_days"))
+        except (TypeError, ValueError):
+            continue
+        if horizon <= 0:
+            continue
+        by_horizon[horizon] = row
+
+    if not by_horizon:
+        return empty
+
+    start = current_price
+    if not start:
+        first = next(iter(by_horizon.values()))
+        start = first.get("current_price")
+    try:
+        start = float(start)
+    except (TypeError, ValueError):
+        return empty
+    if start <= 0:
+        return empty
+
+    ordered = sorted(by_horizon.items())
+    prices = [start] + [float(row.get("predicted_price")) for _, row in ordered if row.get("predicted_price") is not None]
+    if len(prices) < 2:
+        return empty
+
+    future = pd.DataFrame({"close_Price": prices[1:]})
+    scored = score_forecast_path(
+        future,
+        last_actual_price=start,
+        prediction_config=prediction_config,
+    )
+
+    # Short-horizon score from the 30-day snapshot when present (closest
+    # stored point to the 10-day ranking window).
+    short_row = by_horizon.get(30) or by_horizon.get(60) or ordered[0][1]
+    short_days = int(short_row.get("prediction_horizon_days") or scored["short_horizon_days"] or 1)
+    short_price = short_row.get("predicted_price")
+    if short_price:
+        short_return = float(short_price) / start - 1.0
+        mean_daily_pct = (short_return / max(short_days, 1)) * 100.0
+        scored["short_horizon_days"] = short_days
+        scored["short_horizon_return_pct"] = round(short_return * 100.0, 4)
+        scored["short_horizon_mean_daily_pct"] = round(mean_daily_pct, 4)
+        scored["ranking_score"] = round(mean_daily_pct, 4)
+
+    terminal = by_horizon.get(90) or by_horizon.get(max(by_horizon))
+    if terminal and terminal.get("predicted_price"):
+        scored["forecast_return_pct"] = round((float(terminal["predicted_price"]) / start - 1.0) * 100.0, 2)
+
+    max_horizon_return = float(getattr(prediction_config, "max_horizon_return", 0.25) or 0.25)
+    rail_pin_return = float(getattr(prediction_config, "rail_pin_return", 0.20) or 0.20)
+    horizon_frac = (scored.get("forecast_return_pct") or 0.0) / 100.0
+    diffs = [prices[i + 1] - prices[i] for i in range(len(prices) - 1)]
+    monotonic_up = all(delta >= -1e-9 * start for delta in diffs)
+    monotonic_down = all(delta <= 1e-9 * start for delta in diffs)
+    scored["path_monotonic"] = bool(monotonic_up or monotonic_down)
+    pinned_to_abs_cap = abs(horizon_frac) + 1e-6 >= max_horizon_return
+    pinned_to_rail = bool(
+        pinned_to_abs_cap or (scored["path_monotonic"] and abs(horizon_frac) + 1e-6 >= rail_pin_return)
+    )
+    scored["pinned_to_abs_cap"] = pinned_to_abs_cap
+    scored["pinned_to_rail"] = pinned_to_rail
+    scored["ranking_eligible"] = not pinned_to_rail
+    if pinned_to_rail and monotonic_up:
+        scored["path_shape"] = "pinned_up"
+    elif pinned_to_rail and monotonic_down:
+        scored["path_shape"] = "pinned_down"
+    elif monotonic_up:
+        scored["path_shape"] = "one_way_up"
+    elif monotonic_down:
+        scored["path_shape"] = "one_way_down"
+    else:
+        scored["path_shape"] = "two_way"
+    return scored
+
+
 
 def clip_scaled_features(scaled_features, min_value: float = -1.0, max_value: float = 2.0):
     """Clamp scaled features to a mild extrapolation band to limit OOD blowups."""
@@ -290,3 +551,111 @@ def stabilize_prediction(
         random_uniform=random_uniform,
     )
     return float(np.clip(stabilized, -prediction_config.max_daily_return, prediction_config.max_daily_return))
+
+
+def horizon_confidence(day_index: int, prediction_config) -> float:
+    """Decaying trust in one-step model outputs as the recursive horizon grows."""
+    initial = float(getattr(prediction_config, "initial_confidence", 1.0))
+    decay = float(getattr(prediction_config, "confidence_decay_per_day", 0.0))
+    minimum = float(getattr(prediction_config, "min_confidence", 0.0))
+    return float(max(minimum, initial - max(day_index, 0) * decay))
+
+
+def apply_horizon_shrinkage(
+    prediction: float,
+    day_index: int,
+    historical_mean: float,
+    prediction_config,
+) -> float:
+    """Blend the daily return toward the historical mean as the forecast walks out."""
+    if not getattr(prediction_config, "enable_horizon_shrinkage", True):
+        return float(prediction)
+    confidence = horizon_confidence(day_index, prediction_config)
+    mean = 0.0 if np.isnan(historical_mean) else float(historical_mean)
+    return float(confidence * prediction + (1.0 - confidence) * mean)
+
+
+def clip_compounded_path(
+    daily_return: float,
+    *,
+    start_price: float,
+    previous_price: float,
+    day_index: int,
+    historical_mean: float,
+    historical_std: float,
+    prediction_config,
+) -> dict[str, object]:
+    """Cap the recursive price path to a historical random-walk envelope.
+
+    A small positive daily bias compounds to an implausible terminal price
+    over 90 trading days. The path must stay inside the tighter of:
+
+    - ``n * mean ± z * std * sqrt(n)`` from close-to-close returns
+    - an absolute horizon cap ``± max_horizon_return`` scaled by
+      ``sqrt(n / reference_days)`` so a 90-day path cannot exceed ±25%
+      even when ``mean``/``std`` are large or mis-scaled
+    """
+    proposed_return = float(daily_return)
+    previous = float(previous_price)
+    start = float(start_price)
+    if previous <= 0 or start <= 0:
+        return {
+            "daily_return": proposed_return,
+            "new_price": previous * (1.0 + proposed_return),
+            "capped": False,
+        }
+
+    proposed_price = previous * (1.0 + proposed_return)
+    if not getattr(prediction_config, "enable_compounded_path_cap", True):
+        return {
+            "daily_return": proposed_return,
+            "new_price": proposed_price,
+            "capped": False,
+        }
+
+    horizon_days = max(day_index, 0) + 1
+    mean = 0.0 if np.isnan(historical_mean) else float(historical_mean)
+    std = 0.0 if np.isnan(historical_std) else max(float(historical_std), 0.0)
+    max_z = float(getattr(prediction_config, "max_compounded_z", 2.5))
+    expected_log = mean * horizon_days
+    vol = std * np.sqrt(horizon_days)
+    if vol > 0.0:
+        max_log = expected_log + max_z * vol
+        min_log = expected_log - max_z * vol
+    else:
+        max_log = np.inf
+        min_log = -np.inf
+
+    max_horizon_return = getattr(prediction_config, "max_horizon_return", 0.25)
+    ref_days = float(getattr(prediction_config, "horizon_return_reference_days", 90) or 90)
+    if max_horizon_return is not None and float(max_horizon_return) > 0 and ref_days > 0:
+        scale = np.sqrt(horizon_days / ref_days)
+        abs_max_log = float(np.log1p(float(max_horizon_return))) * scale
+        max_log = min(max_log, abs_max_log)
+        min_log = max(min_log, -abs_max_log)
+
+    if not np.isfinite(max_log) or not np.isfinite(min_log):
+        return {
+            "daily_return": proposed_return,
+            "new_price": proposed_price,
+            "capped": False,
+        }
+
+    realized_log = float(np.log(max(proposed_price, 1e-12) / start))
+    if min_log <= realized_log <= max_log:
+        return {
+            "daily_return": proposed_return,
+            "new_price": proposed_price,
+            "capped": False,
+        }
+
+    target_log = min(max(realized_log, min_log), max_log)
+    capped_price = start * float(np.exp(target_log))
+    capped_return = capped_price / previous - 1.0
+    max_daily = float(getattr(prediction_config, "max_daily_return", 0.20))
+    capped_return = float(np.clip(capped_return, -max_daily, max_daily))
+    return {
+        "daily_return": capped_return,
+        "new_price": previous * (1.0 + capped_return),
+        "capped": True,
+    }

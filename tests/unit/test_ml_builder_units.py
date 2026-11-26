@@ -30,21 +30,26 @@ import importlib.util
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../..')))
 
 from prediction_runtime_controls import (
+    apply_frozen_price_level_features,
+    apply_horizon_shrinkage,
     build_prediction_history_cache,
+    clip_compounded_path,
     combine_flat_model_predictions,
+    historical_close_return_stats,
+    snapshot_frozen_price_level_features,
     stabilize_prediction,
     summarize_scaled_feature_drift,
 )
 from sklearn.exceptions import ConvergenceWarning
 
+import model_cache_utils
+
 TENSORFLOW_AVAILABLE = importlib.util.find_spec('tensorflow') is not None
 
 if TENSORFLOW_AVAILABLE:
     import ml_builder
-    import model_cache_utils
 else:
     ml_builder = None
-    model_cache_utils = None
 
 
 class MLBuilderDependencyTestCase(unittest.TestCase):
@@ -439,7 +444,7 @@ class TestRandomForestCacheNormalization(MLBuilderDependencyTestCase):
         mock_save.assert_called_once()
 
 
-class TestSklearnCacheHelpers(MLBuilderDependencyTestCase):
+class TestSklearnCacheHelpers(unittest.TestCase):
     """Direct regression tests for sklearn cache helper normalization and serialization."""
 
     def test_serialize_xgboost_hyperparameters_returns_constructor_safe_payload(self):
@@ -493,6 +498,23 @@ class TestSklearnCacheHelpers(MLBuilderDependencyTestCase):
         serialized = model_cache_utils.serialize_svr_hyperparameters(model)
 
         self.assertEqual(serialized, {'kernel': 'rbf', 'C': 1.5, 'gamma': 0.01, 'epsilon': 0.1})
+
+    def test_normalize_random_forest_maps_deprecated_friedman_mse(self):
+        """Cached friedman_mse is equivalent to squared_error and must be remapped."""
+        normalized = model_cache_utils.normalize_random_forest_hyperparameters({
+            'criterion': 'friedman_mse',
+        })
+        serialized = model_cache_utils.serialize_random_forest_hyperparameters({
+            'criterion': 'Friedman_MSE',
+        })
+        model = model_cache_utils.build_cached_random_forest_model({
+            'criterion': 'friedman_mse',
+            'n_estimators': 10,
+        })
+
+        self.assertEqual(normalized['criterion'], 'squared_error')
+        self.assertEqual(serialized['criterion'], 'squared_error')
+        self.assertEqual(model.get_params()['criterion'], 'squared_error')
 
 
 class TestSklearnCacheContract(MLBuilderDependencyTestCase):
@@ -974,6 +996,90 @@ class TestPredictionStabilization(unittest.TestCase):
         self.assertLessEqual(stabilized, 0.20)
         self.assertGreaterEqual(stabilized, -0.20)
 
+    def test_horizon_shrinkage_blends_toward_historical_mean(self):
+        cfg = types.SimpleNamespace(
+            enable_horizon_shrinkage=True,
+            initial_confidence=0.60,
+            confidence_decay_per_day=0.010,
+            min_confidence=0.35,
+        )
+        day_0 = apply_horizon_shrinkage(0.015, 0, 0.001, cfg)
+        day_90 = apply_horizon_shrinkage(0.015, 90, 0.001, cfg)
+        self.assertAlmostEqual(day_0, 0.60 * 0.015 + 0.40 * 0.001)
+        self.assertAlmostEqual(day_90, 0.35 * 0.015 + 0.65 * 0.001)
+        self.assertLess(abs(day_90 - 0.001), abs(day_0 - 0.001))
+
+    def test_compounded_path_cap_stops_runaway_positive_drift(self):
+        cfg = types.SimpleNamespace(
+            enable_compounded_path_cap=True,
+            max_compounded_z=2.5,
+            max_daily_return=0.20,
+            max_horizon_return=0.25,
+            horizon_return_reference_days=90,
+        )
+        price = 230.0
+        for day in range(90):
+            state = clip_compounded_path(
+                0.015,
+                start_price=230.0,
+                previous_price=price,
+                day_index=day,
+                historical_mean=0.001,
+                historical_std=0.02,
+                prediction_config=cfg,
+            )
+            price = state['new_price']
+        uncapped = 230.0 * (1.015 ** 90)
+        self.assertLess(price, uncapped / 2)
+        self.assertLess(price / 230.0, 2.0)
+
+    def test_horizon_abs_cap_stops_asml_style_drift_when_sigma_is_large(self):
+        """A 1.5%/day bias must not finish near +609% just because σ or μ is large."""
+        cfg = types.SimpleNamespace(
+            enable_compounded_path_cap=True,
+            max_compounded_z=2.5,
+            max_daily_return=0.20,
+            max_horizon_return=0.25,
+            horizon_return_reference_days=90,
+        )
+        start = 1634.4
+        price = start
+        for day in range(90):
+            state = clip_compounded_path(
+                0.015,
+                start_price=start,
+                previous_price=price,
+                day_index=day,
+                historical_mean=0.015,
+                historical_std=0.08,
+                prediction_config=cfg,
+            )
+            price = state['new_price']
+        self.assertLess(price / start, 1.30)
+        self.assertGreater(price / start, 0.70)
+        self.assertTrue(state['capped'])
+
+    def test_snapshot_freezes_only_selected_price_level_features(self):
+        row = pd.Series({
+            'sma_5': 100.0,
+            'rsi_14': 55.0,
+            'vwap': 99.5,
+            '3M': 0.12,
+        })
+        frozen = snapshot_frozen_price_level_features(row, ['sma_5', 'rsi_14', '3M'])
+        self.assertEqual(frozen, {'sma_5': 100.0})
+
+        future = pd.DataFrame({'sma_5': [180.0], 'rsi_14': [70.0], '3M': [0.40]})
+        apply_frozen_price_level_features(future, frozen)
+        self.assertEqual(float(future['sma_5'].iloc[0]), 100.0)
+        self.assertEqual(float(future['rsi_14'].iloc[0]), 70.0)
+        self.assertEqual(float(future['3M'].iloc[0]), 0.40)
+
+    def test_historical_close_return_stats_use_pct_change(self):
+        stats = historical_close_return_stats([100.0, 101.0, 102.01])
+        self.assertEqual(stats['count'], 2)
+        self.assertAlmostEqual(stats['mean'], 0.01, places=6)
+
 
 class TestHistoricalFlatModelBlend(unittest.TestCase):
     def test_combine_flat_model_predictions_clips_outlier_and_uses_available_weights(self):
@@ -1050,6 +1156,25 @@ class TestSvrFitHelpers(MLBuilderDependencyTestCase):
         self.assertEqual(captured, [])
         model.fit.assert_called_once()
 
+    def test_sklearn_tuner_search_suppresses_gpr_and_friedman_warnings(self):
+        tuner = MagicMock()
+
+        def emit_warnings(*_args, **_kwargs):
+            warnings.warn('lbfgs failed to converge', ConvergenceWarning)
+            warnings.warn(
+                'Value `"friedman_mse"` for `criterion` is deprecated and will be removed in 1.11.',
+                FutureWarning,
+            )
+
+        tuner.search.side_effect = emit_warnings
+
+        with warnings.catch_warnings(record=True) as captured:
+            warnings.simplefilter('always')
+            ml_builder._run_sklearn_tuner_search(tuner, np.zeros((2, 2)), np.zeros(2))
+
+        self.assertEqual(captured, [])
+        tuner.search.assert_called_once()
+
 
 class TestHistoricalPredictionState(MLBuilderDependencyTestCase):
     def test_historical_predictions_do_not_overwrite_latest_actual_close(self):
@@ -1101,7 +1226,8 @@ class TestHistoricalPredictionState(MLBuilderDependencyTestCase):
         self.assertEqual(returned_close, actual_close)
         self.assertNotEqual(returned_predicted_close, actual_close)
         self.assertAlmostEqual(returned_predicted_close, 112.211, places=3)
-        self.assertAlmostEqual(first_future_close, actual_close * 1.01, places=3)
+        self.assertGreater(first_future_close, actual_close)
+        self.assertLess(first_future_close / actual_close, 1.05)
 
 
 def run_unit_tests():

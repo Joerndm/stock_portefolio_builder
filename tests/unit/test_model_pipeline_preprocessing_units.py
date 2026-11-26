@@ -227,6 +227,8 @@ class TestTrainerPredictorSharedPreprocessing(unittest.TestCase):
             rows_before_cleaning=260,
             rows_after_cleaning=255,
             min_rows_required=252,
+            dropped_correlated_features=[],
+            train_outliers_removed=0,
         )
 
     @patch("model_trainer.ml_builder.train_and_validate_models", return_value=({}, {}, {}))
@@ -249,6 +251,9 @@ class TestTrainerPredictorSharedPreprocessing(unittest.TestCase):
         mock_prepare.assert_called_once()
         self.assertEqual(mock_prepare.call_args.kwargs["time_steps"], 30)
         self.assertEqual(mock_prepare.call_args.kwargs["min_rows_floor"], model_trainer.get_data_config().min_rows_floor)
+        self.assertIn("correlation_threshold", mock_prepare.call_args.kwargs)
+        self.assertIn("outlier_zscore_threshold", mock_prepare.call_args.kwargs)
+        self.assertTrue(mock_prepare.call_args.kwargs.get("validate_contracts", False))
         self.assertIs(mock_train_models.call_args.kwargs["scaler_y"], self.prepared.scaler_y)
         np.testing.assert_array_equal(mock_train_models.call_args.kwargs["y_train_scaled"], self.prepared.y_train_scaled)
 

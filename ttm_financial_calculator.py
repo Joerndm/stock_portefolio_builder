@@ -22,6 +22,7 @@ The module ensures data consistency across the ML pipeline by:
 Author: Stock Portfolio Builder
 Last Modified: 2026
 """
+import logging
 import datetime
 from typing import Dict, List, Optional, Tuple, Any
 from dateutil.relativedelta import relativedelta
@@ -36,6 +37,8 @@ from enhanced_financial_fetcher import (
 from financial_data_utils import calculate_available_annual_ratios
 
 
+
+logger = logging.getLogger(__name__)
 class TTMFinancialCalculator:
     """
     Calculates financial metrics using TTM data with annual fallback.
@@ -188,7 +191,7 @@ class TTMFinancialCalculator:
                 result['cash_flow'] = cf_annual.T.sort_index()
                 
         except Exception as e:
-            print(f"Error fetching annual financial data for {symbol}: {e}")
+            logger.info("%s", f"Error fetching annual financial data for {symbol}: {e}")
             
         return result
     
@@ -289,10 +292,10 @@ class TTMFinancialCalculator:
                             if ratios_rows:
                                 result['ratios'] = pd.DataFrame(ratios_rows)
                             
-                            print(f"✅ Using TTM data from database for {symbol} ({db_quarters} quarters available)")
+                            logger.info("%s", f"✅ Using TTM data from database for {symbol} ({db_quarters} quarters available)")
                             return result
                 except Exception as e:
-                    print(f"⚠️ Could not check database for {symbol}: {e}")
+                    logger.warning("%s", f"⚠️ Could not check database for {symbol}: {e}")
             
             # 2. Fetch fresh quarterly data from yfinance
             quarterly_data = fetch_quarterly_financial_data(symbol, years)
@@ -309,10 +312,10 @@ class TTMFinancialCalculator:
                 result['income_data'] = quarterly_data.get('income_ttm', pd.DataFrame())
                 result['balance_sheet'] = quarterly_data.get('balance_sheet', pd.DataFrame())
                 result['cash_flow'] = quarterly_data.get('cash_flow_ttm', pd.DataFrame())
-                print(f"✅ Using TTM data for {symbol} ({quarters_available} quarters available)")
+                logger.info("%s", f"✅ Using TTM data for {symbol} ({quarters_available} quarters available)")
                 return result
             else:
-                print(f"⚠️ Only {quarters_available} quarters available for {symbol}, falling back to annual")
+                logger.warning("%s", f"⚠️ Only {quarters_available} quarters available for {symbol}, falling back to annual")
         
         # Fall back to annual data
         annual_data = self.fetch_annual_financial_data(symbol)
@@ -323,9 +326,9 @@ class TTMFinancialCalculator:
             result['income_data'] = annual_data['income']
             result['balance_sheet'] = annual_data['balance_sheet']
             result['cash_flow'] = annual_data['cash_flow']
-            print(f"📅 Using annual data for {symbol}")
+            logger.info("%s", f"📅 Using annual data for {symbol}")
         else:
-            print(f"❌ No financial data available for {symbol}")
+            logger.info("%s", f"❌ No financial data available for {symbol}")
             result['source'] = 'none'
             
         return result
@@ -403,10 +406,10 @@ class TTMFinancialCalculator:
                     info = ticker.info
                     shares_outstanding = info.get('sharesOutstanding', None)
                 except Exception as e:
-                    print(f"   ↳ Could not fetch shares outstanding from API for {symbol}: {e}")
+                    logger.info("%s", f"   ↳ Could not fetch shares outstanding from API for {symbol}: {e}")
             
             if shares_outstanding is None or shares_outstanding == 0:
-                print(f"⚠️ No shares outstanding data for {symbol}")
+                logger.warning("%s", f"⚠️ No shares outstanding data for {symbol}")
                 result['P/E'] = np.nan
                 result['P/B'] = np.nan
                 result['P/S'] = np.nan
@@ -474,12 +477,12 @@ class TTMFinancialCalculator:
                         for ratio_name in missing_ratios:
                             if ratio_name in annual_result.columns and not annual_result[ratio_name].isna().all():
                                 result[ratio_name] = annual_result[ratio_name]
-                                print(f"   ↳ Filled {ratio_name} from annual fallback for {symbol}")
+                                logger.info("%s", f"   ↳ Filled {ratio_name} from annual fallback for {symbol}")
                 except Exception as fallback_err:
-                    print(f"   ↳ Annual fallback failed for {symbol}: {fallback_err}")
+                    logger.info("%s", f"   ↳ Annual fallback failed for {symbol}: {fallback_err}")
             
         except Exception as e:
-            print(f"Error calculating TTM ratios for {symbol}: {e}")
+            logger.info("%s", f"Error calculating TTM ratios for {symbol}: {e}")
             result['P/E'] = np.nan
             result['P/B'] = np.nan
             result['P/S'] = np.nan
@@ -595,7 +598,7 @@ class TTMFinancialCalculator:
             result[['P/E', 'P/B', 'P/S', 'P/FCF']] = result[['P/E', 'P/B', 'P/S', 'P/FCF']].shift(1)
             
         except Exception as e:
-            print(f"Error calculating annual ratios for {symbol}: {e}")
+            logger.info("%s", f"Error calculating annual ratios for {symbol}: {e}")
             result['P/E'] = np.nan
             result['P/B'] = np.nan
             result['P/S'] = np.nan
@@ -772,14 +775,14 @@ def calculate_ratios_ttm_with_fallback(
         if ttm_usable:
             return calculator._calculate_ratios_from_ttm(symbol, combined_stock_data_df, fin_data)
         else:
-            print(f"⚠️ TTM data exists for {symbol} but key metrics (eps, bvps, fcf) are all NULL — falling back to annual")
+            logger.warning("%s", f"⚠️ TTM data exists for {symbol} but key metrics (eps, bvps, fcf) are all NULL — falling back to annual")
     
     # Fall back to existing calculation logic for annual data
     result = calculate_available_annual_ratios(combined_stock_data_df)
     result['ratio_data_source'] = 'annual'
     result['quarters_available'] = fin_data['quarters_available']
 
-    print(f"📅 Ratios calculated using annual data for {symbol}")
+    logger.info("%s", f"📅 Ratios calculated using annual data for {symbol}")
 
     return result
 
@@ -825,33 +828,33 @@ def validate_existing_ratios_against_ttm(
 
 # Demo/testing
 if __name__ == "__main__":
-    print("Testing TTM Financial Calculator")
-    print("="*60)
+    logger.info("%s", "Testing TTM Financial Calculator")
+    logger.info("%s", "="*60)
     
     symbol = "AAPL"
     
     # Test 1: Check TTM availability
     calculator = TTMFinancialCalculator()
     can_use, quarters = calculator.can_use_ttm(symbol)
-    print(f"\n1. TTM availability for {symbol}:")
-    print(f"   Can use TTM: {can_use}")
-    print(f"   Quarters available: {quarters}")
+    logger.info("%s", f"\n1. TTM availability for {symbol}:")
+    logger.info("%s", f"   Can use TTM: {can_use}")
+    logger.info("%s", f"   Quarters available: {quarters}")
     
     # Test 2: Get best available financials
-    print(f"\n2. Getting best available financials for {symbol}...")
+    logger.info("%s", f"\n2. Getting best available financials for {symbol}...")
     fin_data = calculator.get_best_available_financials(symbol, prefer_ttm=True)
-    print(f"   Data source: {fin_data['source']}")
-    print(f"   Quarters available: {fin_data['quarters_available']}")
+    logger.info("%s", f"   Data source: {fin_data['source']}")
+    logger.info("%s", f"   Quarters available: {fin_data['quarters_available']}")
     
     # Test 3: Validate TTM vs Annual
-    print(f"\n3. Validating TTM vs Annual data for {symbol}...")
+    logger.info("%s", f"\n3. Validating TTM vs Annual data for {symbol}...")
     validation = calculator.validate_ttm_vs_annual(symbol)
-    print(f"   Validation passed: {validation['valid']}")
+    logger.info("%s", f"   Validation passed: {validation['valid']}")
     if validation['warnings']:
-        print(f"   Warnings: {validation['warnings']}")
+        logger.warning("%s", f"   Warnings: {validation['warnings']}")
     
     # Test 4: Calculate ratios with source tracking
-    print(f"\n4. Testing ratio calculation...")
+    logger.info("%s", f"\n4. Testing ratio calculation...")
     # Create sample price data
     import yfinance as yf
     ticker_data = yf.download(symbol, period='1y', progress=False)
@@ -861,6 +864,6 @@ if __name__ == "__main__":
     })
     
     result = calculator.calculate_ratios_with_source_tracking(symbol, price_df)
-    print(f"   Data source: {result['ratio_data_source'].iloc[0]}")
-    print(f"   Sample P/E: {result['P/E'].dropna().iloc[-1]:.2f}")
-    print(f"   Sample P/B: {result['P/B'].dropna().iloc[-1]:.2f}")
+    logger.info("%s", f"   Data source: {result['ratio_data_source'].iloc[0]}")
+    logger.info("%s", f"   Sample P/E: {result['P/E'].dropna().iloc[-1]:.2f}")
+    logger.info("%s", f"   Sample P/B: {result['P/B'].dropna().iloc[-1]:.2f}")

@@ -49,8 +49,11 @@ services:
       DB_USER: ${DB_USER:-stock_user}
       DB_PASSWORD: ${DB_PASSWORD:-stock_pass}
       DB_NAME: ${DB_NAME:-stock_portefolio_builder}
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
     volumes:
       - ./:/app
+    gpus: all
     deploy:
       resources:
         reservations:
@@ -87,8 +90,11 @@ services:
       PREDICT_MAX_AGE_DAYS: "1"
       MAX_STOCKS_PER_CYCLE: "25"
       SCHEDULER_RUN_ON_START: "true"
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
     volumes:
       - ./:/app
+    gpus: all
     deploy:
       resources:
         reservations:

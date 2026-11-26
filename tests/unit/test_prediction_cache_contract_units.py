@@ -128,6 +128,8 @@ class TestPricePredictorCacheStatuses(unittest.TestCase):
             rows_before_cleaning=260,
             rows_after_cleaning=255,
             min_rows_required=252,
+            dropped_correlated_features=[],
+            train_outliers_removed=0,
         )
 
     @patch("price_predictor.db_interactions.import_stock_dataset")

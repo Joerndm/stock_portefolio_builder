@@ -103,6 +103,18 @@ def _coerce_choice(value: Any, default: str) -> str:
     return str(value).strip().lower()
 
 
+def _normalize_rf_criterion(value: Any) -> str:
+    """Map RF split criteria onto values sklearn still supports."""
+    if value in (None, ''):
+        return 'squared_error'
+    lowered = str(value).strip().lower()
+    if lowered in {'friedman_mse', 'mse', 'squared_error'}:
+        return 'squared_error'
+    if lowered in {'mae', 'absolute_error'}:
+        return 'absolute_error'
+    return 'squared_error'
+
+
 def _normalize_max_features(value: Any) -> Any:
     if value is None:
         return None
@@ -154,7 +166,7 @@ def normalize_random_forest_hyperparameters(hyperparameters: Mapping[str, Any] |
         'max_depth': _coerce_int(params.get('max_depth')),
         'min_samples_split': _coerce_int(params.get('min_samples_split', 5)) or 5,
         'min_samples_leaf': _coerce_int(params.get('min_samples_leaf', 2)) or 2,
-        'criterion': params.get('criterion', 'squared_error'),
+        'criterion': _normalize_rf_criterion(params.get('criterion', 'squared_error')),
         'bootstrap': bootstrap,
         'max_features': _normalize_max_features(params.get('max_features', 'sqrt')),
         'max_samples': max_samples,

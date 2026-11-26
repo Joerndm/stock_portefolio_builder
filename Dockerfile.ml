@@ -13,7 +13,9 @@ WORKDIR /app
 
 COPY requirements_PY_3_12.txt requirements_PY_3_12_ml.txt ./
 RUN python -m pip install --upgrade pip \
-    && python -m pip install --no-cache-dir -r requirements_PY_3_12_ml.txt
+    && python -m pip install --no-cache-dir -r requirements_PY_3_12_ml.txt \
+    && python -m pip install --no-cache-dir "pytest>=8.0.0" \
+    && python -c "import pytest, sklearn, xgboost; print('ml-cpu-image-ok', pytest.__version__)"
 
 COPY . .
 

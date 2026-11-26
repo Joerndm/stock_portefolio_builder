@@ -27,6 +27,7 @@ Usage:
     result = run_portfolio_construction(investor_profile=profile)
 """
 
+import logging
 import os
 import sys
 import time
@@ -46,13 +47,18 @@ from portfolio_config import (
     RiskLevel,
     InvestmentStrategy,
     get_default_profile,
-    DEFAULT_RISK_FREE_RATE
+    DEFAULT_RISK_FREE_RATE,
+    max_weight_for_universe,
 )
+from pipeline_config import get_pred_config
+from prediction_runtime_controls import path_score_from_horizons
 from blacklist_manager import get_blacklist_manager
 
 
 # ─── Strategy-aware fundamental scoring ──────────────────────────────
 
+
+logger = logging.getLogger(__name__)
 def _get_fundamental_score(
     ticker: str,
     strategy: InvestmentStrategy,
@@ -246,7 +252,24 @@ def rank_and_select_stocks(
         if best_horizon is None or best_horizon.get('predicted_return') is None:
             continue
 
-        predicted_return = best_horizon['predicted_return']
+        path_score = summary.get('path_score') or path_score_from_horizons(
+            horizons,
+            current_price=summary.get('current_price') or best_horizon.get('current_price'),
+            prediction_config=get_pred_config(),
+        )
+        if path_score.get('pinned_to_rail') or path_score.get('ranking_eligible') is False:
+            logger.info(
+                "%s",
+                f"[SKIP] {ticker} pinned_to_rail shape={path_score.get('path_shape')} "
+                f"90d={path_score.get('forecast_return_pct')}%",
+            )
+            continue
+
+        predicted_return = path_score.get('short_horizon_return_pct')
+        if predicted_return is not None:
+            predicted_return = float(predicted_return) / 100.0
+        else:
+            predicted_return = best_horizon['predicted_return']
         pred_std = best_horizon.get('prediction_std')
         conf_lower_5 = best_horizon.get('confidence_lower_5')
         conf_upper_95 = best_horizon.get('confidence_upper_95')
@@ -283,6 +306,8 @@ def rank_and_select_stocks(
         rankings.append({
             'ticker': ticker,
             'predicted_return': predicted_return,
+            'ranking_score': path_score.get('ranking_score'),
+            'path_shape': path_score.get('path_shape'),
             'downside_risk': downside_risk,
             'upside_potential': upside_potential,
             'pred_std': pred_std,
@@ -300,22 +325,22 @@ def rank_and_select_stocks(
     selected = rankings[:portfolio_size]
 
     # Print ranking report
-    print(f"\n{'=' * 90}")
-    print(f"STOCK RANKING & SELECTION ({risk_level.value.upper()} risk, {strategy.value.upper()} strategy)")
-    print(f"{'=' * 90}")
-    print(f"Eligible stocks: {len(rankings)}, Selecting top {min(portfolio_size, len(rankings))}")
-    print(f"\n{'Rank':<6} {'Ticker':<14} {'Pred Return':<14} {'Downside':<12} {'Upside':<12} {'Fund':<8} {'Score':<10} {'Sel'}")
-    print(f"{'-' * 90}")
+    logger.info("%s", f"\n{'=' * 90}")
+    logger.info("%s", f"STOCK RANKING & SELECTION ({risk_level.value.upper()} risk, {strategy.value.upper()} strategy)")
+    logger.info("%s", f"{'=' * 90}")
+    logger.info("%s", f"Eligible stocks: {len(rankings)}, Selecting top {min(portfolio_size, len(rankings))}")
+    logger.info("%s", f"\n{'Rank':<6} {'Ticker':<14} {'10-30d Ret':<14} {'Shape':<14} {'Downside':<12} {'Fund':<8} {'Score':<10} {'Sel'}")
+    logger.info("%s", f"{'-' * 90}")
 
     for i, r in enumerate(rankings[:min(30, len(rankings))]):
         is_selected = "  *" if i < portfolio_size else ""
         ds = f"{r['downside_risk']:.2%}" if r['downside_risk'] is not None else "N/A"
-        us = f"{r['upside_potential']:.2%}" if r['upside_potential'] is not None else "N/A"
         fs = f"{r['fund_score']:+.2f}"
-        print(f"{i+1:<6} {r['ticker']:<14} {r['predicted_return']:<14.2%} "
-              f"{ds:<12} {us:<12} {fs:<8} {r['score']:<10.4f}{is_selected}")
+        shape = r.get('path_shape') or ""
+        logger.info("%s", f"{i+1:<6} {r['ticker']:<14} {r['predicted_return']:<14.2%} "
+              f"{shape:<14} {ds:<12} {fs:<8} {r['score']:<10.4f}{is_selected}")
 
-    print(f"{'=' * 90}")
+    logger.info("%s", f"{'=' * 90}")
 
     return [r['ticker'] for r in selected]
 
@@ -364,11 +389,11 @@ def collect_historical_prices(
                 dropped.append(ticker)
 
         except Exception as e:
-            print(f"[WARNING] Could not fetch historical data for {ticker}: {e}")
+            logger.warning("%s", f"[WARNING] Could not fetch historical data for {ticker}: {e}")
             dropped.append(ticker)
 
     if dropped:
-        print(f"[INFO] Dropped {len(dropped)} tickers with insufficient historical data: {dropped}")
+        logger.info("%s", f"[INFO] Dropped {len(dropped)} tickers with insufficient historical data: {dropped}")
 
     if not price_data:
         return pd.DataFrame()
@@ -376,7 +401,7 @@ def collect_historical_prices(
     price_df = pd.DataFrame(price_data)
     price_df = price_df.dropna(how='any')
 
-    print(f"[INFO] Historical price matrix: {len(price_df)} trading days x {len(price_df.columns)} stocks")
+    logger.info("%s", f"[INFO] Historical price matrix: {len(price_df)} trading days x {len(price_df.columns)} stocks")
 
     return price_df
 
@@ -413,15 +438,15 @@ def run_portfolio_construction(
     if investor_profile is None:
         investor_profile = get_default_profile("balanced")
 
-    print("\n" + "=" * 70)
-    print("PORTFOLIO BUILDER — Phase 3")
-    print("=" * 70)
-    print(f"Risk Level: {investor_profile.risk_level.value.upper()}")
-    print(f"Investment Period: {investor_profile.investment_years} years")
-    print(f"Target Portfolio Size: {investor_profile.portfolio_size} stocks")
-    print(f"Volatility Cap: {investor_profile.get_volatility_cap():.0%}")
-    print(f"Max Prediction Age: {max_prediction_age_days} days")
-    print("=" * 70 + "\n")
+    logger.info("%s", "\n" + "=" * 70)
+    logger.info("%s", "PORTFOLIO BUILDER — Phase 3")
+    logger.info("%s", "=" * 70)
+    logger.info("%s", f"Risk Level: {investor_profile.risk_level.value.upper()}")
+    logger.info("%s", f"Investment Period: {investor_profile.investment_years} years")
+    logger.info("%s", f"Target Portfolio Size: {investor_profile.portfolio_size} stocks")
+    logger.info("%s", f"Volatility Cap: {investor_profile.get_volatility_cap():.0%}")
+    logger.info("%s", f"Max Prediction Age: {max_prediction_age_days} days")
+    logger.info("%s", "=" * 70 + "\n")
 
     # Combine exclusions
     blacklisted = get_blacklist_manager().get_blacklist()
@@ -437,11 +462,11 @@ def run_portfolio_construction(
     )
     prediction_tickers = [t for t in prediction_tickers if t not in all_excluded]
 
-    print(f"[INFO] Found {len(prediction_tickers)} tickers with recent predictions")
-    print(f"[INFO] Excluded {len(all_excluded)} tickers\n")
+    logger.info("%s", f"[INFO] Found {len(prediction_tickers)} tickers with recent predictions")
+    logger.info("%s", f"[INFO] Excluded {len(all_excluded)} tickers\n")
 
     if len(prediction_tickers) < 2:
-        print("[ERROR] Not enough tickers with predictions for portfolio construction (need >= 2)")
+        logger.error("%s", "[ERROR] Not enough tickers with predictions for portfolio construction (need >= 2)")
         return {'ef_result': None, 'mc_result': None, 'selected_tickers': [], 'run_id': None}
 
     # Create portfolio run record in database
@@ -453,21 +478,22 @@ def run_portfolio_construction(
             portfolio_size=investor_profile.portfolio_size,
             excluded_tickers=all_excluded
         )
-        print(f"[DB] Created portfolio run ID: {run_id}")
+        logger.info("%s", f"[DB] Created portfolio run ID: {run_id}")
     except Exception as e:
-        print(f"[WARNING] Could not create portfolio run record: {e}")
+        logger.warning("%s", f"[WARNING] Could not create portfolio run record: {e}")
 
     # Step 2: Rank and select stocks
-    print("\n[STEP 2] Ranking stocks by predicted return / risk...")
+    logger.info("%s", "\n[STEP 2] Ranking stocks by predicted return / risk...")
     selected_tickers = rank_and_select_stocks(
         prediction_tickers=prediction_tickers,
         portfolio_size=investor_profile.portfolio_size,
         risk_level=investor_profile.risk_level,
-        max_prediction_age_days=max_prediction_age_days
+        max_prediction_age_days=max_prediction_age_days,
+        strategy=investor_profile.strategy,
     )
 
     if len(selected_tickers) < 2:
-        print("[ERROR] Not enough selected stocks for portfolio optimization")
+        logger.error("%s", "[ERROR] Not enough selected stocks for portfolio optimization")
         if run_id:
             try:
                 db_interactions.update_portfolio_run(
@@ -488,14 +514,14 @@ def run_portfolio_construction(
                 failed_predictions=len(prediction_tickers) - len(selected_tickers)
             )
         except Exception as e:
-            print(f"[WARNING] Could not update portfolio run: {e}")
+            logger.warning("%s", f"[WARNING] Could not update portfolio run: {e}")
 
     # Step 3: Fetch historical prices
-    print(f"\n[STEP 3] Fetching historical prices for {len(selected_tickers)} selected stocks...")
+    logger.info("%s", f"\n[STEP 3] Fetching historical prices for {len(selected_tickers)} selected stocks...")
     historical_prices = collect_historical_prices(selected_tickers)
 
     if historical_prices.empty or len(historical_prices.columns) < 2:
-        print("[ERROR] Not enough historical price data for portfolio optimization")
+        logger.error("%s", "[ERROR] Not enough historical price data for portfolio optimization")
         if run_id:
             try:
                 db_interactions.update_portfolio_run(
@@ -507,7 +533,7 @@ def run_portfolio_construction(
         return {'ef_result': None, 'mc_result': None, 'selected_tickers': selected_tickers, 'run_id': run_id}
 
     # Step 4: Efficient frontier optimization
-    print(f"\n[STEP 4] Running efficient frontier optimization...")
+    logger.info("%s", f"\n[STEP 4] Running efficient frontier optimization...")
     ef_result = None
     pf_mc_result = None
 
@@ -515,8 +541,8 @@ def run_portfolio_construction(
         risk_free_rate = DEFAULT_RISK_FREE_RATE
         volatility_cap = investor_profile.get_volatility_cap()
 
-        max_weight = min(0.25, 1.0 / max(len(historical_prices.columns) * 0.5, 1))
-        max_weight = max(max_weight, 0.05)
+        max_weight = max_weight_for_universe(len(historical_prices.columns))
+        logger.info("%s", f"[INFO] Max weight per stock: {max_weight:.1%} ({len(historical_prices.columns)} names)")
 
         ef_result = efficient_frontier.optimize_portfolio(
             price_df=historical_prices,
@@ -529,10 +555,10 @@ def run_portfolio_construction(
             plot=True
         )
 
-        print("[OK] Efficient frontier optimization complete!")
+        logger.info("%s", "[OK] Efficient frontier optimization complete!")
 
     except Exception as ef_error:
-        print(f"[ERROR] Efficient frontier optimization failed: {ef_error}")
+        logger.error("%s", f"[ERROR] Efficient frontier optimization failed: {ef_error}")
         traceback.print_exc()
         if run_id:
             try:
@@ -545,7 +571,7 @@ def run_portfolio_construction(
         return {'ef_result': None, 'mc_result': None, 'selected_tickers': selected_tickers, 'run_id': run_id}
 
     # Step 5: Portfolio-level Monte Carlo
-    print(f"\n[STEP 5] Running portfolio Monte Carlo simulation...")
+    logger.info("%s", f"\n[STEP 5] Running portfolio Monte Carlo simulation...")
     try:
         pf_mc_result = monte_carlo_sim.portfolio_monte_carlo(
             weights=list(ef_result['optimal_weights'].values()),
@@ -556,9 +582,9 @@ def run_portfolio_construction(
             num_simulations=5000,
             seed=42
         )
-        print("[OK] Portfolio Monte Carlo complete!")
+        logger.info("%s", "[OK] Portfolio Monte Carlo complete!")
     except Exception as mc_error:
-        print(f"[ERROR] Portfolio Monte Carlo failed: {mc_error}")
+        logger.error("%s", f"[ERROR] Portfolio Monte Carlo failed: {mc_error}")
         traceback.print_exc()
 
     # Step 6: Export to database
@@ -570,9 +596,9 @@ def run_portfolio_construction(
                     run_id=run_id,
                     holdings_df=ef_result['holdings_df']
                 )
-                print(f"[DB] Exported {holdings_exported} portfolio holdings")
+                logger.info("%s", f"[DB] Exported {holdings_exported} portfolio holdings")
             except Exception as db_error:
-                print(f"[WARNING] Could not export holdings to DB: {db_error}")
+                logger.warning("%s", f"[WARNING] Could not export holdings to DB: {db_error}")
 
         # Update portfolio run with metrics
         try:
@@ -590,9 +616,9 @@ def run_portfolio_construction(
                 update_kwargs['mc_return_p95'] = pf_mc_result['final_return_p95']
 
             db_interactions.update_portfolio_run(**update_kwargs)
-            print("[DB] Updated portfolio run with optimization and MC metrics")
+            logger.info("%s", "[DB] Updated portfolio run with optimization and MC metrics")
         except Exception as db_error:
-            print(f"[WARNING] Could not update portfolio run metrics: {db_error}")
+            logger.warning("%s", f"[WARNING] Could not update portfolio run metrics: {db_error}")
 
     # Finalize timing
     overall_time = time.time() - overall_start
@@ -607,23 +633,23 @@ def run_portfolio_construction(
 
     # Print final summary
     if ef_result is not None:
-        print(f"\n{'=' * 70}")
-        print(f"OPTIMIZED PORTFOLIO ({investor_profile.risk_level.value.upper()} RISK)")
-        print(f"{'=' * 70}")
-        print(f"Expected Annual Return:  {ef_result['expected_return']:.2%}")
-        print(f"Expected Volatility:     {ef_result['expected_volatility']:.2%}")
-        print(f"Sharpe Ratio:            {ef_result['sharpe_ratio']:.4f}")
-        print(f"Number of Holdings:      {len(ef_result['holdings_df'])}")
+        logger.info("%s", f"\n{'=' * 70}")
+        logger.info("%s", f"OPTIMIZED PORTFOLIO ({investor_profile.risk_level.value.upper()} RISK)")
+        logger.info("%s", f"{'=' * 70}")
+        logger.info("%s", f"Expected Annual Return:  {ef_result['expected_return']:.2%}")
+        logger.info("%s", f"Expected Volatility:     {ef_result['expected_volatility']:.2%}")
+        logger.info("%s", f"Sharpe Ratio:            {ef_result['sharpe_ratio']:.4f}")
+        logger.info("%s", f"Number of Holdings:      {len(ef_result['holdings_df'])}")
 
         if pf_mc_result is not None:
-            print(f"\n{investor_profile.investment_years}-Year Monte Carlo Outlook:")
-            print(f"  Mean Return:           {pf_mc_result['final_return_mean']:.2%}")
-            print(f"  Downside (5th pct):    {pf_mc_result['final_return_p5']:.2%}")
-            print(f"  Upside (95th pct):     {pf_mc_result['final_return_p95']:.2%}")
-            print(f"  Mean Final Value:      {pf_mc_result['final_value_mean']:,.0f} (from 100,000)")
+            logger.info("%s", f"\n{investor_profile.investment_years}-Year Monte Carlo Outlook:")
+            logger.info("%s", f"  Mean Return:           {pf_mc_result['final_return_mean']:.2%}")
+            logger.info("%s", f"  Downside (5th pct):    {pf_mc_result['final_return_p5']:.2%}")
+            logger.info("%s", f"  Upside (95th pct):     {pf_mc_result['final_return_p95']:.2%}")
+            logger.info("%s", f"  Mean Final Value:      {pf_mc_result['final_value_mean']:,.0f} (from 100,000)")
 
-        print(f"\nTotal execution time: {overall_time:.1f}s")
-        print(f"{'=' * 70}")
+        logger.info("%s", f"\nTotal execution time: {overall_time:.1f}s")
+        logger.info("%s", f"{'=' * 70}")
 
     return {
         'ef_result': ef_result,

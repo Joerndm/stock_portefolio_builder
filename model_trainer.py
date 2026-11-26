@@ -207,6 +207,9 @@ def train_single_stock(
             validation_size=data_cfg.validation_size,
             test_size=data_cfg.test_size,
             min_rows_floor=data_cfg.min_rows_floor,
+            correlation_threshold=data_cfg.correlation_threshold,
+            outlier_zscore_threshold=data_cfg.outlier_zscore_threshold,
+            validate_contracts=True,
         )
 
         if prepared_data.dropped_rows > 0:
@@ -215,6 +218,12 @@ def train_single_stock(
                         prepared_data.rows_before_cleaning,
                         prepared_data.rows_after_cleaning,
                         prepared_data.dropped_rows)
+        if prepared_data.dropped_correlated_features:
+            logger.info("   [%s] Correlation filter dropped %d features",
+                        stock_symbol, len(prepared_data.dropped_correlated_features))
+        if prepared_data.train_outliers_removed:
+            logger.info("   [%s] Outlier removal dropped %d training rows",
+                        stock_symbol, prepared_data.train_outliers_removed)
 
         # Train ML models (hyperparameters are saved to DB automatically)
         _, _, _ = ml_builder.train_and_validate_models(
@@ -284,7 +293,8 @@ def run_model_training(
     time_steps: int = None,
     use_tcn: bool = None,
     use_sequence_model: bool = None,
-    max_stocks: Optional[int] = None
+    max_stocks: Optional[int] = None,
+    tickers: Optional[List[str]] = None,
 ):
     """
     Main entry point: train models for stocks that need it.
@@ -300,6 +310,7 @@ def run_model_training(
         time_steps: Time steps for sequence models (None = use config)
         use_tcn: Use TCN (True) or LSTM (False) (None = use config)
         max_stocks: Maximum number of stocks to process in this run (None = all)
+        tickers: If set, train only these symbols (still respects blacklist)
         
     Returns:
         dict with training summary
@@ -361,6 +372,18 @@ def run_model_training(
 
     # Build work queue: untrained first, then stale
     work_queue = untrained + stale
+    if tickers:
+        requested = [t.strip() for t in tickers if t and t.strip()]
+        known = set(untrained + stale + list(fresh))
+        work_queue = [t for t in requested if t not in all_excluded]
+        missing = [t for t in requested if t not in known and t not in all_excluded]
+        if missing:
+            logger.info(
+                "[INFO] Requested tickers not in freshness lists (will still attempt): %s",
+                ", ".join(missing),
+            )
+            work_queue = work_queue + [t for t in missing if t not in work_queue]
+        logger.info("[INFO] Ticker filter active: %s", ", ".join(work_queue) or "(none)")
     if max_stocks is not None:
         work_queue = work_queue[:max_stocks]
 
@@ -471,6 +494,12 @@ def main(argv: Optional[List[str]] = None) -> Dict:
                         help="Max model age in days before retraining (default: 30)")
     parser.add_argument("--max-stocks", type=int, default=None,
                         help="Maximum number of stocks to process in this run")
+    parser.add_argument(
+        "--ticker",
+        nargs="+",
+        metavar="TICKER",
+        help="Train only these tickers (e.g. --ticker AAPL NOVO-B.CO)",
+    )
     parser.add_argument("--use-lstm", action="store_true",
                         help="Use LSTM instead of TCN as sequence model")
     parser.add_argument("--time-steps", type=int, default=None,
@@ -508,7 +537,8 @@ def main(argv: Optional[List[str]] = None) -> Dict:
         max_model_age_days=args.max_age,
         time_steps=args.time_steps,
         use_tcn=not args.use_lstm if args.use_lstm else None,
-        max_stocks=args.max_stocks
+        max_stocks=args.max_stocks,
+        tickers=args.ticker,
     )
 
 

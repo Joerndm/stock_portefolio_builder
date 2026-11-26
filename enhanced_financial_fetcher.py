@@ -30,6 +30,7 @@ Dependencies:
 Author: Stock Portfolio Builder
 Last Modified: 2026
 """
+import logging
 import os
 import datetime
 from typing import Dict, List, Optional, Tuple, Union
@@ -43,6 +44,8 @@ import yfinance as yf
 FMP_API_KEY = os.environ.get('FMP_API_KEY', '')
 
 
+
+logger = logging.getLogger(__name__)
 class QuarterlyFinancialFetcher:
     """
     Fetches quarterly financial data and calculates TTM metrics.
@@ -164,7 +167,7 @@ class QuarterlyFinancialFetcher:
                         pass
                 
                 if quarterly_income is None or quarterly_income.empty:
-                    print(f"No quarterly income statement data available for {symbol}")
+                    logger.info("%s", f"No quarterly income statement data available for {symbol}")
                     return pd.DataFrame()
                 
                 # Transpose to have dates as rows
@@ -185,13 +188,13 @@ class QuarterlyFinancialFetcher:
                 error_str = str(e).lower()
                 if '429' in error_str or 'too many requests' in error_str:
                     wait_time = (attempt + 1) * 30  # 30s, 60s, 90s
-                    print(f"Rate limited fetching {symbol}. Waiting {wait_time}s (attempt {attempt + 1}/{retry_count})")
+                    logger.info("%s", f"Rate limited fetching {symbol}. Waiting {wait_time}s (attempt {attempt + 1}/{retry_count})")
                     time.sleep(wait_time)
                 else:
-                    print(f"Error fetching quarterly income statement for {symbol}: {e}")
+                    logger.info("%s", f"Error fetching quarterly income statement for {symbol}: {e}")
                     return pd.DataFrame()
         
-        print(f"Failed to fetch quarterly income statement for {symbol} after {retry_count} attempts")
+        logger.info("%s", f"Failed to fetch quarterly income statement for {symbol} after {retry_count} attempts")
         return pd.DataFrame()
     
     def fetch_quarterly_balance_sheet(self, symbol: str, years: int = 10) -> pd.DataFrame:
@@ -211,7 +214,7 @@ class QuarterlyFinancialFetcher:
             quarterly_bs = ticker.quarterly_balancesheet
             
             if quarterly_bs is None or quarterly_bs.empty:
-                print(f"No quarterly balance sheet data available for {symbol}")
+                logger.info("%s", f"No quarterly balance sheet data available for {symbol}")
                 return pd.DataFrame()
             
             df = quarterly_bs.T.copy()
@@ -226,7 +229,7 @@ class QuarterlyFinancialFetcher:
             return df
             
         except Exception as e:
-            print(f"Error fetching quarterly balance sheet for {symbol}: {e}")
+            logger.info("%s", f"Error fetching quarterly balance sheet for {symbol}: {e}")
             return pd.DataFrame()
     
     def fetch_quarterly_cash_flow(self, symbol: str, years: int = 10) -> pd.DataFrame:
@@ -246,7 +249,7 @@ class QuarterlyFinancialFetcher:
             quarterly_cf = ticker.quarterly_cashflow
             
             if quarterly_cf is None or quarterly_cf.empty:
-                print(f"No quarterly cash flow data available for {symbol}")
+                logger.info("%s", f"No quarterly cash flow data available for {symbol}")
                 return pd.DataFrame()
             
             df = quarterly_cf.T.copy()
@@ -261,7 +264,7 @@ class QuarterlyFinancialFetcher:
             return df
             
         except Exception as e:
-            print(f"Error fetching quarterly cash flow for {symbol}: {e}")
+            logger.info("%s", f"Error fetching quarterly cash flow for {symbol}: {e}")
             return pd.DataFrame()
     
     def _annual_cashflow_fallback(self, symbol: str, years: int = 10) -> pd.DataFrame:
@@ -307,11 +310,11 @@ class QuarterlyFinancialFetcher:
             for src, dst in col_map.items():
                 result[dst] = df[src].values if src in df.columns else np.nan
             
-            print(f"   ↳ Using annual cash flow as TTM fallback for {symbol} ({len(result)} years)")
+            logger.info("%s", f"   ↳ Using annual cash flow as TTM fallback for {symbol} ({len(result)} years)")
             return result
             
         except Exception as e:
-            print(f"   ↳ Annual cash flow fallback failed for {symbol}: {e}")
+            logger.info("%s", f"   ↳ Annual cash flow fallback failed for {symbol}: {e}")
             return pd.DataFrame()
     
     def _standardize_income_columns(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -516,7 +519,7 @@ class QuarterlyFinancialFetcher:
             # Align dates across all dataframes
             common_dates = set(income_ttm['date']) & set(balance_sheet.index)
             if not common_dates:
-                print(f"No common dates found for {symbol}")
+                logger.info("%s", f"No common dates found for {symbol}")
                 return pd.DataFrame()
             
             for date in sorted(common_dates):
@@ -585,7 +588,7 @@ class QuarterlyFinancialFetcher:
             return df
             
         except Exception as e:
-            print(f"Error calculating ratios for {symbol}: {e}")
+            logger.info("%s", f"Error calculating ratios for {symbol}: {e}")
             return pd.DataFrame()
     
     def fetch_complete_quarterly_financials(
@@ -950,9 +953,9 @@ def merge_quarterly_data(db_data: pd.DataFrame, yfinance_data: pd.DataFrame,
     if new_dates:
         new_quarters = yfinance_data[yfinance_data['fiscal_quarter_end'].isin(new_dates)]
         result_parts.append(new_quarters)
-        print(f"  Found {len(new_quarters)} new quarters for {ticker}")
+        logger.info("%s", f"  Found {len(new_quarters)} new quarters for {ticker}")
     else:
-        print(f"  No new quarters to add for {ticker} (updating {len(update_dates)} existing)")
+        logger.info("%s", f"  No new quarters to add for {ticker} (updating {len(update_dates)} existing)")
     
     # Combine all parts
     if result_parts:
@@ -965,29 +968,29 @@ def merge_quarterly_data(db_data: pd.DataFrame, yfinance_data: pd.DataFrame,
 
 # Demo/testing code
 if __name__ == "__main__":
-    print("Testing Enhanced Financial Data Fetcher")
-    print("="*50)
+    logger.info("%s", "Testing Enhanced Financial Data Fetcher")
+    logger.info("%s", "="*50)
     
     # Test with a sample stock
     symbol = "AAPL"
-    print(f"\nFetching quarterly financials for {symbol}...")
+    logger.info("%s", f"\nFetching quarterly financials for {symbol}...")
     
     data = fetch_quarterly_financial_data(symbol, years=5)
     
-    print(f"\nIncome Statement (Quarterly) - {len(data['income_quarterly'])} quarters:")
+    logger.info("%s", f"\nIncome Statement (Quarterly) - {len(data['income_quarterly'])} quarters:")
     if not data['income_quarterly'].empty:
-        print(data['income_quarterly'].tail())
+        logger.info("%s", data['income_quarterly'].tail())
     
-    print(f"\nIncome Statement (TTM) - {len(data['income_ttm'])} periods:")
+    logger.info("%s", f"\nIncome Statement (TTM) - {len(data['income_ttm'])} periods:")
     if not data['income_ttm'].empty:
-        print(data['income_ttm'].tail())
+        logger.info("%s", data['income_ttm'].tail())
     
-    print(f"\nFinancial Ratios - {len(data['ratios'])} periods:")
+    logger.info("%s", f"\nFinancial Ratios - {len(data['ratios'])} periods:")
     if not data['ratios'].empty:
-        print(data['ratios'][['date', 'gross_margin_ttm', 'roe_ttm', 'current_ratio']].tail())
+        logger.info("%s", data['ratios'][['date', 'gross_margin_ttm', 'roe_ttm', 'current_ratio']].tail())
     
     # Convert to annual-compatible format
-    print("\nConverted to annual-compatible format:")
+    logger.info("%s", "\nConverted to annual-compatible format:")
     annual_compat = convert_quarterly_to_annual_compatible(data)
     if not annual_compat.empty:
-        print(annual_compat.tail())
+        logger.info("%s", annual_compat.tail())

@@ -725,7 +725,7 @@ This module defines and tunes all five models plus the ensemble.
   - `min_samples_split`: 2–20
   - `min_samples_leaf`: 1–10
   - `max_features`: ['sqrt', 'log2', 0.3–1.0]
-  - `criterion`: ['squared_error', 'absolute_error', 'friedman_mse']
+  - `criterion`: ['squared_error', 'absolute_error']
   - `bootstrap`: [True, False]
   - `max_samples`: 0.5–1.0 (when bootstrap=True)
 - Tuning: Keras Tuner `Sklearn` wrapper with `Hyperband`, up to `rf_trials` trials.

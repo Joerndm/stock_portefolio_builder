@@ -31,6 +31,7 @@ import datetime
 import argparse
 import traceback
 import threading
+import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, List, Optional, Tuple, Set
 from dateutil.relativedelta import relativedelta
@@ -39,14 +40,22 @@ import pandas as pd
 import numpy as np
 import yfinance as yf
 
+logger = logging.getLogger(__name__)
+
+# Per-thread log buffer used by parallel workers so ticker output stays atomic.
+_thread_log_state = threading.local()
+
 
 class _ThreadLocalStdout:
     """
     Thread-local stdout wrapper for parallel processing.
-    
-    When a thread sets a buffer via set_buffer(), all print/write calls
-    from that thread go to the buffer instead of the real stdout.
-    Other threads (without a buffer) write to the real stdout normally.
+
+    When a thread sets a buffer via set_buffer(), all write calls from that
+    thread go to the buffer instead of the real stdout. Other threads (without
+    a buffer) write to the real stdout normally.
+
+    Logging is handled separately by ``_ThreadBufferHandler`` so logger output
+    from workers is captured into the same per-ticker buffer.
     """
 
     def __init__(self, original):
@@ -75,9 +84,54 @@ class _ThreadLocalStdout:
         else:
             self._original.flush()
 
-    # Delegate other attributes to the original stdout
     def __getattr__(self, name):
         return getattr(self._original, name)
+
+
+class _ThreadBufferHandler(logging.Handler):
+    """Logging handler that respects the per-thread worker buffer."""
+
+    def __init__(self, fallback_stream=None):
+        super().__init__()
+        self._fallback = fallback_stream or sys.__stdout__
+
+    def emit(self, record):
+        try:
+            msg = self.format(record)
+            buf = getattr(_thread_log_state, 'buffer', None)
+            if buf is not None:
+                buf.write(msg + self.terminator)
+            else:
+                self._fallback.write(msg + self.terminator)
+                self._fallback.flush()
+        except Exception:
+            self.handleError(record)
+
+
+def _set_thread_log_buffer(buffer):
+    _thread_log_state.buffer = buffer
+
+
+def _clear_thread_log_buffer():
+    _thread_log_state.buffer = None
+
+
+def configure_orchestrator_logging(level: int = logging.INFO) -> None:
+    """Configure root logging once for CLI / programmatic runs."""
+    root = logging.getLogger()
+    root.setLevel(level)
+    already = any(isinstance(h, _ThreadBufferHandler) for h in root.handlers)
+    if not already:
+        handler = _ThreadBufferHandler()
+        handler.setLevel(level)
+        handler.setFormatter(logging.Formatter(
+            "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S",
+        ))
+        root.addHandler(handler)
+    else:
+        for h in root.handlers:
+            h.setLevel(level)
 
 # Local imports
 from dynamic_index_fetcher import (
@@ -198,7 +252,7 @@ class StockDataOrchestrator:
             with open(MONTHLY_FETCH_CACHE_FILE, 'w') as f:
                 json.dump(self._monthly_fetch_cache, f, indent=2)
         except IOError as e:
-            print(f"Warning: Could not save monthly fetch cache: {e}")
+            logger.warning("%s", f"Warning: Could not save monthly fetch cache: {e}")
 
     def _should_fetch_from_wikipedia(self) -> bool:
         """
@@ -283,17 +337,17 @@ class StockDataOrchestrator:
             )
             self._probe_database_connection(db_engine)
             self.db_con = db_engine
-            print("✓ Database connection established")
+            logger.info("%s", "✓ Database connection established")
         except Exception as e:
-            print(f"⚠️  Database connection failed: {e}")
+            logger.warning("%s", f"⚠️  Database connection failed: {e}")
             hint = self._build_db_connection_hint(db_host, str(e))
             if hint:
-                print(f"   ↳ {hint}")
+                logger.info("%s", f"   ↳ {hint}")
             self.db_con = None
 
     def _reconnect_database(self):
         """Re-establish database connection after a lost connection."""
-        print("   ↳ Reconnecting to database...")
+        logger.info("%s", "   ↳ Reconnecting to database...")
         try:
             if self.db_con is not None:
                 self.db_con.dispose()
@@ -316,14 +370,14 @@ class StockDataOrchestrator:
         Returns:
             DataFrame with Symbol, Index, Exchange columns
         """
-        print(f"\n{'='*60}")
-        print(f"Fetching symbols from indices: {', '.join(self.indices)}")
-        print(f"{'='*60}")
+        logger.info("%s", f"\n{'='*60}")
+        logger.info("%s", f"Fetching symbols from indices: {', '.join(self.indices)}")
+        logger.info("%s", f"{'='*60}")
 
         should_fetch_wikipedia = force_wikipedia or self._should_fetch_from_wikipedia()
 
         if should_fetch_wikipedia:
-            print("\n📡 Monthly Wikipedia fetch: Fetching fresh index constituents...")
+            logger.info("%s", "\n📡 Monthly Wikipedia fetch: Fetching fresh index constituents...")
             symbols_df = dynamic_fetch_index_data(
                 indices=self.indices,
                 include_market_indices=self.include_market_indices,
@@ -335,10 +389,10 @@ class StockDataOrchestrator:
 
             # Update the monthly fetch timestamp
             self._update_wikipedia_fetch_timestamp()
-            print(f"   ✓ Wikipedia fetch complete, cached for this month")
+            logger.info("%s", f"   ✓ Wikipedia fetch complete, cached for this month")
         else:
             # Use database tickers instead of Wikipedia
-            print("\n📁 Using database tickers (Wikipedia already fetched this month)...")
+            logger.info("%s", "\n📁 Using database tickers (Wikipedia already fetched this month)...")
             try:
                 db_tickers = db_interactions.import_ticker_list()
                 symbols_df = pd.DataFrame({
@@ -346,7 +400,7 @@ class StockDataOrchestrator:
                     'Index': 'Database',
                     'Exchange': 'various'
                 })
-                print(f"   ✓ Loaded {len(db_tickers)} tickers from database")
+                logger.info("%s", f"   ✓ Loaded {len(db_tickers)} tickers from database")
 
                 # Add market indices if requested
                 if self.include_market_indices:
@@ -359,8 +413,8 @@ class StockDataOrchestrator:
                     symbols_df = symbols_df.drop_duplicates(subset=['Symbol'])
 
             except Exception as e:
-                print(f"   ⚠️  Could not load from database: {e}")
-                print("   → Falling back to Wikipedia fetch...")
+                logger.warning("%s", f"   ⚠️  Could not load from database: {e}")
+                logger.info("%s", "   → Falling back to Wikipedia fetch...")
                 symbols_df = dynamic_fetch_index_data(
                     indices=self.indices,
                     include_market_indices=self.include_market_indices,
@@ -376,9 +430,9 @@ class StockDataOrchestrator:
         symbols_df = symbols_df[symbols_df['Symbol'].isin(valid_symbols)]
         self.processing_stats['blacklisted'] = len(blacklisted)
 
-        print(f"\n✓ Total symbols after filtering: {len(symbols_df)}")
+        logger.info("%s", f"\n✓ Total symbols after filtering: {len(symbols_df)}")
         if blacklisted:
-            print(f"  ↳ Filtered {len(blacklisted)} blacklisted tickers")
+            logger.info("%s", f"  ↳ Filtered {len(blacklisted)} blacklisted tickers")
 
         return symbols_df
 
@@ -390,7 +444,7 @@ class StockDataOrchestrator:
         """
         self._monthly_fetch_cache = {}
         self._save_monthly_fetch_cache()
-        print("✓ Monthly cache cleared. Next run will fetch from Wikipedia.")
+        logger.info("%s", "✓ Monthly cache cleared. Next run will fetch from Wikipedia.")
 
     def get_monthly_fetch_status(self) -> Dict:
         """
@@ -429,7 +483,7 @@ class StockDataOrchestrator:
                 continue
 
             if canonical_ticker != original_ticker:
-                print(f"   ↳ Legacy ticker detected: {original_ticker} → {canonical_ticker}")
+                logger.info("%s", f"   ↳ Legacy ticker detected: {original_ticker} → {canonical_ticker}")
                 try:
                     migration = db_interactions.migrate_legacy_ticker(
                         original_ticker,
@@ -437,15 +491,11 @@ class StockDataOrchestrator:
                         db_con=self.db_con,
                     )
                     if migration.get('changes'):
-                        print(
-                            f"   ↳ Migrated legacy database rows for {original_ticker} "
-                            f"to {canonical_ticker}"
-                        )
+                        logger.info("%s", f"   ↳ Migrated legacy database rows for {original_ticker} "
+                            f"to {canonical_ticker}")
                 except Exception as migration_error:
-                    print(
-                        f"   ⚠️  Could not migrate legacy ticker {original_ticker}: "
-                        f"{migration_error}"
-                    )
+                    logger.warning("%s", f"   ⚠️  Could not migrate legacy ticker {original_ticker}: "
+                        f"{migration_error}")
 
             if canonical_ticker in seen or self.blacklist.is_blacklisted(canonical_ticker):
                 continue
@@ -513,18 +563,18 @@ class StockDataOrchestrator:
                 details=error_msg[:200]
             )
             self.processing_stats['blacklisted'] += 1
-            print(f"   ↳ Added {ticker} to blacklist (reason: {blacklist_reason})")
+            logger.info("%s", f"   ↳ Added {ticker} to blacklist (reason: {blacklist_reason})")
 
             # If delisted, also remove from database to keep it clean
             if blacklist_reason == 'delisted':
-                print(f"   ↳ Cleaning up database for delisted ticker {ticker}...")
+                logger.info("%s", f"   ↳ Cleaning up database for delisted ticker {ticker}...")
                 try:
                     deleted = self.blacklist.cleanup_database(ticker, self.db_con)
                     if deleted:
                         total_deleted = sum(deleted.values())
-                        print(f"   ↳ Removed {total_deleted} records from database")
+                        logger.info("%s", f"   ↳ Removed {total_deleted} records from database")
                 except Exception as cleanup_error:
-                    print(f"   ⚠️ Database cleanup failed: {cleanup_error}")
+                    logger.warning("%s", f"   ⚠️ Database cleanup failed: {cleanup_error}")
 
             return True
 
@@ -578,7 +628,7 @@ class StockDataOrchestrator:
                 return
 
             # Check which of these still return valid yfinance data
-            print(f"\n🔍 Ticker change detection: {len(disappeared)} DB tickers no longer in any index")
+            logger.info("%s", f"\n🔍 Ticker change detection: {len(disappeared)} DB tickers no longer in any index")
             stale_candidates = []
             for ticker in sorted(disappeared):
                 try:
@@ -596,19 +646,19 @@ class StockDataOrchestrator:
                             db_con=self.db_con,
                         )
                         if migration.get('changes'):
-                            print(f"     {ticker}: migrated to {resolved_symbol}")
+                            logger.info("%s", f"     {ticker}: migrated to {resolved_symbol}")
                 except Exception:
                     stale_candidates.append((ticker, 'api_error'))
 
             if stale_candidates:
-                print(f"   ⚠️  POTENTIAL RENAMES/DELISTINGS ({len(stale_candidates)}):")
+                logger.warning("%s", f"   ⚠️  POTENTIAL RENAMES/DELISTINGS ({len(stale_candidates)}):")
                 for t, reason in stale_candidates:
-                    print(f"     {t}: {reason}")
-                print(f"   → Review and add to blacklist or clean up if confirmed.")
+                    logger.info("%s", f"     {t}: {reason}")
+                logger.info("%s", f"   → Review and add to blacklist or clean up if confirmed.")
             else:
-                print(f"   ✓ All {len(disappeared)} tickers still return valid data (just removed from index)")
+                logger.info("%s", f"   ✓ All {len(disappeared)} tickers still return valid data (just removed from index)")
         except Exception as e:
-            print(f"   ⚠️  Ticker change detection skipped: {e}")
+            logger.warning("%s", f"   ⚠️  Ticker change detection skipped: {e}")
 
     def process_stock_info(self, ticker: str) -> Tuple[bool, Optional[pd.DataFrame]]:
         """
@@ -624,7 +674,7 @@ class StockDataOrchestrator:
             if db_interactions.does_stock_exists_stock_info_data(ticker):
                 return True, None
 
-            print(f"   → Fetching company info for {ticker}")
+            logger.info("%s", f"   → Fetching company info for {ticker}")
 
             # Use stock_data_fetch function
             from stock_data_fetch import fetch_stock_standard_data
@@ -634,7 +684,7 @@ class StockDataOrchestrator:
             return True, stock_info_df
 
         except Exception as e:
-            print(f"   ✗ Error fetching stock info: {e}")
+            logger.error("%s", f"   ✗ Error fetching stock info: {e}")
             if self._handle_ticker_error(ticker, e, "stock_info"):
                 return False, None
             return False, None
@@ -671,13 +721,13 @@ class StockDataOrchestrator:
             if not force_full and db_interactions.does_stock_exists_stock_price_data(ticker):
                 return self._update_price_data(ticker, stock_info, is_index)
 
-            print(f"   → Fetching full price history for {ticker}")
+            logger.info("%s", f"   → Fetching full price history for {ticker}")
 
             # Fetch full historical data
             stock_price_data_df = fetch_stock_price_data(ticker)
 
             if stock_price_data_df.empty:
-                print(f"   ✗ No price data available for {ticker}")
+                logger.error("%s", f"   ✗ No price data available for {ticker}")
                 return False, None
 
             # Calculate all indicators
@@ -703,7 +753,7 @@ class StockDataOrchestrator:
             stock_price_data_df = stock_price_data_df.dropna(subset=critical_cols)
 
             if stock_price_data_df.empty:
-                print(f"   ✗ DataFrame empty after processing for {ticker}")
+                logger.error("%s", f"   ✗ DataFrame empty after processing for {ticker}")
                 return False, None
 
             # Validate: reject data with impossible price spikes (>300% day-over-day)
@@ -716,12 +766,12 @@ class StockDataOrchestrator:
 
             # Export to database
             db_interactions.export_stock_price_data(stock_price_data_df)
-            print(f"   ✓ Exported {len(stock_price_data_df)} price records")
+            logger.info("%s", f"   ✓ Exported {len(stock_price_data_df)} price records")
 
             return True, stock_price_data_df
 
         except Exception as e:
-            print(f"   ✗ Error processing price data: {e}")
+            logger.error("%s", f"   ✗ Error processing price data: {e}")
             traceback.print_exc()
             if self._handle_ticker_error(ticker, e, "price_data"):
                 return False, None
@@ -752,10 +802,8 @@ class StockDataOrchestrator:
 
         dropped_rows = before_count - len(sanitized_df)
         if dropped_rows > 0:
-            print(
-                f"   ↳ Dropped {dropped_rows} invalid price rows for {ticker} "
-                f"during {context}"
-            )
+            logger.info("%s", f"   ↳ Dropped {dropped_rows} invalid price rows for {ticker} "
+                f"during {context}")
 
         return sanitized_df
 
@@ -795,7 +843,7 @@ class StockDataOrchestrator:
                     break
                 except (KeyError, Exception) as db_err:
                     if _db_attempt < 2 and ("Lost connection" in str(db_err) or "2013" in str(db_err)):
-                        print(f"   ↳ DB connection lost, retrying ({_db_attempt + 1}/3)...")
+                        logger.info("%s", f"   ↳ DB connection lost, retrying ({_db_attempt + 1}/3)...")
                         time.sleep(2 * (_db_attempt + 1))
                         continue
                     raise
@@ -811,10 +859,10 @@ class StockDataOrchestrator:
             should_fetch, new_date, reason = should_fetch_new_data(last_db_date, ticker)
 
             if not should_fetch:
-                print(f"   ↳ {reason}")
+                logger.info("%s", f"   ↳ {reason}")
                 return True, None
 
-            print(f"   → Updating price data from {new_date}")
+            logger.info("%s", f"   → Updating price data from {new_date}")
 
             # Get enough historical data for indicator calculations (with retry)
             for _db_attempt in range(3):
@@ -825,7 +873,7 @@ class StockDataOrchestrator:
                     break
                 except (KeyError, Exception) as db_err:
                     if _db_attempt < 2 and ("Lost connection" in str(db_err) or "2013" in str(db_err)):
-                        print(f"   ↳ DB connection lost, retrying ({_db_attempt + 1}/3)...")
+                        logger.info("%s", f"   ↳ DB connection lost, retrying ({_db_attempt + 1}/3)...")
                         time.sleep(2 * (_db_attempt + 1))
                         continue
                     raise
@@ -835,7 +883,7 @@ class StockDataOrchestrator:
             new_stock_price_data_df = fetch_stock_price_data(ticker, new_date)
             
             if new_stock_price_data_df.empty:
-                print(f"   ↳ No new data available")
+                logger.info("%s", f"   ↳ No new data available")
                 return True, None
             
             # Combine old and new data, keeping only NEW rows for calculation context
@@ -871,7 +919,7 @@ class StockDataOrchestrator:
                 )
                 if deleted_counts:
                     deleted_total = sum(deleted_counts.values())
-                    print(f"   ↳ Deleted {deleted_total} invalid historical rows across related tables")
+                    logger.info("%s", f"   ↳ Deleted {deleted_total} invalid historical rows across related tables")
 
             stock_price_data_df = self._sanitize_price_frame(
                 ticker, stock_price_data_df, "historical update preparation"
@@ -881,7 +929,7 @@ class StockDataOrchestrator:
             )
 
             if stock_price_data_df.empty or new_stock_price_data_df.empty:
-                print(f"   ↳ No valid price rows available after sanitation")
+                logger.info("%s", f"   ↳ No valid price rows available after sanitation")
                 return True, None
             
             # Concatenate, ensuring no duplicate columns
@@ -896,7 +944,7 @@ class StockDataOrchestrator:
             )
 
             if combined_df.empty:
-                print(f"   ↳ No valid combined price rows to recalculate")
+                logger.info("%s", f"   ↳ No valid combined price rows to recalculate")
                 return True, None
             
             # Recalculate all indicators
@@ -926,7 +974,7 @@ class StockDataOrchestrator:
             combined_df = combined_df.dropna(subset=critical_cols)
             
             if combined_df.empty:
-                print(f"   ↳ No valid new data to export")
+                logger.info("%s", f"   ↳ No valid new data to export")
                 return True, None
             
             # Validate: reject data with impossible price spikes (>300% day-over-day)
@@ -936,12 +984,12 @@ class StockDataOrchestrator:
 
             # Export new data
             db_interactions.export_stock_price_data(combined_df)
-            print(f"   ✓ Exported {len(combined_df)} new price records")
+            logger.info("%s", f"   ✓ Exported {len(combined_df)} new price records")
             
             return True, combined_df
             
         except Exception as e:
-            print(f"   ✗ Error updating price data: {e}")
+            logger.error("%s", f"   ✗ Error updating price data: {e}")
             traceback.print_exc()
             return False, None
     
@@ -977,14 +1025,14 @@ class StockDataOrchestrator:
                 
                 if full_stock_financial_data_df.empty:
                     # Income statement exists but merge with balance sheet/cash flow produced no rows
-                    print(f"   ↳ Financial data merge returned empty — fetching fresh data")
+                    logger.info("%s", f"   ↳ Financial data merge returned empty — fetching fresh data")
                     full_stock_financial_data_df = fetch_stock_financial_data(ticker)
                     if full_stock_financial_data_df.empty:
-                        print(f"   ↳ No financial data available")
+                        logger.info("%s", f"   ↳ No financial data available")
                         return False, None
                     full_stock_financial_data_df = full_stock_financial_data_df.replace([np.inf, -np.inf], np.nan)
                     db_interactions.export_stock_financial_data(full_stock_financial_data_df)
-                    print(f"   ✓ Exported {len(full_stock_financial_data_df)} financial records (fresh)")
+                    logger.info("%s", f"   ✓ Exported {len(full_stock_financial_data_df)} financial records (fresh)")
                     return True, full_stock_financial_data_df
                 
                 db_date = full_stock_financial_data_df.iloc[0]["date"]
@@ -993,7 +1041,7 @@ class StockDataOrchestrator:
                 try:
                     new_financial_data_df = fetch_stock_financial_data(ticker)
                     if new_financial_data_df.empty:
-                        print(f"   ↳ No new financial data available")
+                        logger.info("%s", f"   ↳ No new financial data available")
                         return True, full_stock_financial_data_df
                     
                     # Replace infinity values with NaN
@@ -1002,25 +1050,25 @@ class StockDataOrchestrator:
                     source_date = new_financial_data_df["date"].dt.date.iloc[-1]
                     
                     if db_date == source_date and len(full_stock_financial_data_df) >= len(new_financial_data_df):
-                        print(f"   ↳ Financial data is up to date")
+                        logger.info("%s", f"   ↳ Financial data is up to date")
                         return True, full_stock_financial_data_df
                     
                     # Export ALL fetched data (export does DELETE + INSERT,
                     # so we must pass the complete dataset, not just new rows)
                     db_interactions.export_stock_financial_data(new_financial_data_df)
-                    print(f"   ✓ Exported {len(new_financial_data_df)} financial records (full refresh)")
+                    logger.info("%s", f"   ✓ Exported {len(new_financial_data_df)} financial records (full refresh)")
                     return True, new_financial_data_df
                     
                 except Exception as e:
-                    print(f"   ↳ Could not update financial data: {e}")
+                    logger.info("%s", f"   ↳ Could not update financial data: {e}")
                     return True, full_stock_financial_data_df
             
             # Fetch new financial data
-            print(f"   → Fetching financial data for {ticker}")
+            logger.info("%s", f"   → Fetching financial data for {ticker}")
             full_stock_financial_data_df = fetch_stock_financial_data(ticker)
             
             if full_stock_financial_data_df.empty:
-                print(f"   ↳ No financial data available")
+                logger.info("%s", f"   ↳ No financial data available")
                 return False, None
             
             # Replace infinity values with NaN
@@ -1028,12 +1076,12 @@ class StockDataOrchestrator:
             
             # Export to database
             db_interactions.export_stock_financial_data(full_stock_financial_data_df)
-            print(f"   ✓ Exported {len(full_stock_financial_data_df)} financial records")
+            logger.info("%s", f"   ✓ Exported {len(full_stock_financial_data_df)} financial records")
             
             return True, full_stock_financial_data_df
             
         except Exception as e:
-            print(f"   ✗ Error processing financial data: {e}")
+            logger.error("%s", f"   ✗ Error processing financial data: {e}")
             # Don't blacklist for financial data errors - company might just not have reports
             return False, None
     
@@ -1061,18 +1109,18 @@ class StockDataOrchestrator:
         )
         
         try:
-            print(f"   → Processing quarterly data for {ticker}")
+            logger.info("%s", f"   → Processing quarterly data for {ticker}")
             
             # Check if we should fetch from API or use cached data
             if not force_fetch:
                 should_fetch, reason = db_interactions.should_fetch_quarterly_data(ticker)
                 if not should_fetch:
-                    print(f"   ↳ Using cached quarterly data ({reason})")
+                    logger.info("%s", f"   ↳ Using cached quarterly data ({reason})")
                     return True
                 else:
-                    print(f"   ↳ Fetching from API: {reason}")
+                    logger.info("%s", f"   ↳ Fetching from API: {reason}")
             else:
-                print(f"   ↳ Force fetch enabled - bypassing cache")
+                logger.info("%s", f"   ↳ Force fetch enabled - bypassing cache")
             
             # Track the latest quarter and count for metadata update
             latest_quarter_end = None
@@ -1105,7 +1153,7 @@ class StockDataOrchestrator:
                         db_interactions.export_quarterly_income_stmt(merged_income)
                         new_quarters = len(merged_income) - existing_quarters
                         if new_quarters > 0:
-                            print(f"   ↳ Added {new_quarters} new quarters (total: {len(merged_income)})")
+                            logger.info("%s", f"   ↳ Added {new_quarters} new quarters (total: {len(merged_income)})")
                         
                         # Track for metadata
                         total_quarters = len(merged_income)
@@ -1117,7 +1165,7 @@ class StockDataOrchestrator:
                             elif hasattr(latest_quarter_end, 'to_pydatetime'):
                                 latest_quarter_end = latest_quarter_end.to_pydatetime().date()
                 except Exception as e:
-                    print(f"   ↳ Could not export quarterly income: {e}")
+                    logger.info("%s", f"   ↳ Could not export quarterly income: {e}")
             
             # 2. Fetch quarterly balance sheet from yfinance
             quarterly_bs = self.quarterly_fetcher.fetch_quarterly_balance_sheet(ticker)
@@ -1134,7 +1182,7 @@ class StockDataOrchestrator:
                     if not merged_bs.empty:
                         db_interactions.export_quarterly_balancesheet(merged_bs)
                 except Exception as e:
-                    print(f"   ↳ Could not export quarterly balance sheet: {e}")
+                    logger.info("%s", f"   ↳ Could not export quarterly balance sheet: {e}")
             
             # 3. Fetch quarterly cash flow from yfinance
             quarterly_cf = self.quarterly_fetcher.fetch_quarterly_cash_flow(ticker)
@@ -1156,7 +1204,7 @@ class StockDataOrchestrator:
                     if not merged_cf.empty:
                         db_interactions.export_quarterly_cashflow(merged_cf)
                 except Exception as e:
-                    print(f"   ↳ Could not export quarterly cash flow: {e}")
+                    logger.info("%s", f"   ↳ Could not export quarterly cash flow: {e}")
             
             # Update fetch metadata after successful processing
             db_interactions.update_quarterly_fetch_metadata(
@@ -1168,7 +1216,7 @@ class StockDataOrchestrator:
             return True
             
         except Exception as e:
-            print(f"   ↳ Could not fetch quarterly data: {e}")
+            logger.info("%s", f"   ↳ Could not fetch quarterly data: {e}")
             return False
     
     def process_ratio_data(self, ticker: str, prefer_ttm: bool = True
@@ -1212,7 +1260,7 @@ class StockDataOrchestrator:
             )
             
             if newest_financial_date is None:
-                print(f"   [SKIP] No financial data available for ratio calculation")
+                logger.info("%s", f"   [SKIP] No financial data available for ratio calculation")
                 return False, None
             
             # Determine which scenario we're in
@@ -1220,13 +1268,13 @@ class StockDataOrchestrator:
                 # ========================================
                 # SCENARIO 1: INITIAL POPULATION
                 # ========================================
-                print(f"   [INIT] Initial ratio population for {ticker}")
+                logger.info("%s", f"   [INIT] Initial ratio population for {ticker}")
                 
                 # Get ALL financial statement dates
                 all_fin_dates = db_interactions.get_all_financial_dates(ticker, include_quarterly=prefer_ttm)
                 
                 if all_fin_dates.empty:
-                    print(f"   [SKIP] No financial statement dates found")
+                    logger.info("%s", f"   [SKIP] No financial statement dates found")
                     return False, None
                 
                 # Start from the earliest *price* date so ratios cover the
@@ -1267,11 +1315,11 @@ class StockDataOrchestrator:
                 needs_recalculation = False
                 if last_fin_date_used is not None and newest_financial_date > last_fin_date_used:
                     needs_recalculation = True
-                    print(f"   [RECALC] New financial data detected: {newest_financial_date} > {last_fin_date_used}")
+                    logger.info("%s", f"   [RECALC] New financial data detected: {newest_financial_date} > {last_fin_date_used}")
                 elif last_fin_date_used is None:
                     # Old ratio data without financial_date_used tracking - needs recalculation
                     needs_recalculation = True
-                    print(f"   [RECALC] Legacy ratio data without financial_date_used tracking")
+                    logger.info("%s", f"   [RECALC] Legacy ratio data without financial_date_used tracking")
                 
                 if needs_recalculation:
                     # ========================================
@@ -1284,7 +1332,7 @@ class StockDataOrchestrator:
                         # Legacy data - delete all and recalculate from earliest financial date
                         earliest_fin_date = all_fin_dates['date'].min()
                         recalculate_from = pd.to_datetime(earliest_fin_date).strftime('%Y-%m-%d')
-                        print(f"   [RECALC] Starting from earliest financial date: {recalculate_from}")
+                        logger.info("%s", f"   [RECALC] Starting from earliest financial date: {recalculate_from}")
                     else:
                         # Find the first financial date newer than what we've used
                         fin_dates_after_used = all_fin_dates[all_fin_dates['date'] > pd.to_datetime(last_fin_date_used)]
@@ -1301,7 +1349,7 @@ class StockDataOrchestrator:
                     deleted_count = db_interactions.delete_stock_ratio_data_from_date(
                         ticker, recalculate_from
                     )
-                    print(f"   [DELETE] Deleted {deleted_count} ratio records from {recalculate_from}")
+                    logger.info("%s", f"   [DELETE] Deleted {deleted_count} ratio records from {recalculate_from}")
                     
                     # Get ALL financial data for proper forward-fill
                     count_query2 = sa_text("SELECT COUNT(financial_Statement_Date) FROM stock_income_stmt_data WHERE ticker = :ticker")
@@ -1319,12 +1367,12 @@ class StockDataOrchestrator:
                     # Check if already up to date
                     today = datetime.datetime.now().strftime("%Y-%m-%d")
                     if str(last_ratio_date) == today:
-                        print(f"   [OK] Ratio data is up to date")
+                        logger.info("%s", f"   [OK] Ratio data is up to date")
                         return True, None
                     
                     # Just calculate for new days
                     recalculate_from = (pd.to_datetime(last_ratio_date) + timedelta(days=1)).strftime('%Y-%m-%d')
-                    print(f"   [UPDATE] Adding ratios from {recalculate_from}")
+                    logger.info("%s", f"   [UPDATE] Adding ratios from {recalculate_from}")
                     
                     # Only need the latest financial data
                     full_stock_financial_data_df = db_interactions.import_stock_financial_data(
@@ -1333,13 +1381,13 @@ class StockDataOrchestrator:
             
             # Validate financial data
             if full_stock_financial_data_df is None or full_stock_financial_data_df.empty:
-                print(f"   [SKIP] No financial data for ratio calculation")
+                logger.info("%s", f"   [SKIP] No financial data for ratio calculation")
                 return False, None
             
             full_stock_financial_data_df = drop_all_null_columns(full_stock_financial_data_df)
             
             if full_stock_financial_data_df.empty:
-                print(f"   [SKIP] Financial data empty after dropna")
+                logger.info("%s", f"   [SKIP] Financial data empty after dropna")
                 return False, None
             
             # Get price data from the recalculate_from date (with retry for connection drops)
@@ -1351,7 +1399,7 @@ class StockDataOrchestrator:
                     break
                 except Exception as db_err:
                     if _db_attempt < 2 and ("Lost connection" in str(db_err) or "2013" in str(db_err)):
-                        print(f"   ↳ DB connection lost, retrying ({_db_attempt + 1}/3)...")
+                        logger.info("%s", f"   ↳ DB connection lost, retrying ({_db_attempt + 1}/3)...")
                         time.sleep(2 * (_db_attempt + 1))
                         self._reconnect_database()
                         continue
@@ -1359,9 +1407,9 @@ class StockDataOrchestrator:
             
             if stock_price_data_df.empty:
                 if ratio_exists:
-                    print(f"   [OK] No new price data for ratio calculation from {recalculate_from}")
+                    logger.info("%s", f"   [OK] No new price data for ratio calculation from {recalculate_from}")
                     return True, None
-                print(f"   [SKIP] No price data for ratio calculation from {recalculate_from}")
+                logger.info("%s", f"   [SKIP] No price data for ratio calculation from {recalculate_from}")
                 return False, None
             
             # Combine and calculate ratios
@@ -1400,28 +1448,28 @@ class StockDataOrchestrator:
             if available_ratio_cols:
                 all_nan_mask = stock_ratio_data_df[available_ratio_cols].isna().all(axis=1)
                 if all_nan_mask.any():
-                    print(f"   [CLEAN] Dropping {all_nan_mask.sum()} rows with all-NaN ratios")
+                    logger.info("%s", f"   [CLEAN] Dropping {all_nan_mask.sum()} rows with all-NaN ratios")
                     stock_ratio_data_df = stock_ratio_data_df[~all_nan_mask].reset_index(drop=True)
             
             # Replace inf/-inf with NaN (e.g. P/E when EPS is zero)
             if available_ratio_cols:
                 inf_count = np.isinf(stock_ratio_data_df[available_ratio_cols].select_dtypes(include='number')).sum().sum()
                 if inf_count > 0:
-                    print(f"   [CLEAN] Replacing {inf_count} inf values with NaN")
+                    logger.info("%s", f"   [CLEAN] Replacing {inf_count} inf values with NaN")
                     stock_ratio_data_df[available_ratio_cols] = stock_ratio_data_df[available_ratio_cols].replace([np.inf, -np.inf], np.nan)
 
             if stock_ratio_data_df.empty:
-                print(f"   [SKIP] No valid ratio data to export")
+                logger.info("%s", f"   [SKIP] No valid ratio data to export")
                 return False, None
             
             # Export to database
             db_interactions.export_stock_ratio_data(stock_ratio_data_df)
-            print(f"   [OK] Exported {len(stock_ratio_data_df)} ratio records")
+            logger.info("%s", f"   [OK] Exported {len(stock_ratio_data_df)} ratio records")
             
             return True, stock_ratio_data_df
             
         except Exception as e:
-            print(f"   [ERROR] Error processing ratio data: {e}")
+            logger.error("%s", f"   [ERROR] Error processing ratio data: {e}")
             traceback.print_exc()
             return False, None
     
@@ -1438,15 +1486,15 @@ class StockDataOrchestrator:
         Returns:
             True if processing succeeded, False otherwise
         """
-        print(f"\n{'─'*50}")
-        print(f"Processing: {ticker}")
-        print(f"{'─'*50}")
+        logger.info("%s", f"\n{'─'*50}")
+        logger.info("%s", f"Processing: {ticker}")
+        logger.info("%s", f"{'─'*50}")
         
         self.processing_stats['total'] += 1
         
         # Check blacklist
         if self.blacklist.is_blacklisted(ticker):
-            print(f"   ↳ Skipped (blacklisted)")
+            logger.info("%s", f"   ↳ Skipped (blacklisted)")
             self.processing_stats['skipped'] += 1
             return False
         
@@ -1466,11 +1514,11 @@ class StockDataOrchestrator:
         if not stock_info:
             # Check if ticker exists in our database — if so, proceed without fresh info
             if db_interactions.does_stock_exists_stock_price_data(ticker):
-                print(f"   ↳ API unavailable, using existing DB data for {ticker}")
+                logger.info("%s", f"   ↳ API unavailable, using existing DB data for {ticker}")
                 stock_info = {}  # Empty dict — will skip type checks gracefully
             else:
                 error_msg = f"Cannot access: No data available for {ticker}"
-                print(f"   ✗ {error_msg}")
+                logger.error("%s", f"   ✗ {error_msg}")
                 self._handle_ticker_error(ticker, ValueError(error_msg), "info")
                 self._add_failed_ticker(ticker, error_msg)
                 self.processing_stats['errors'] += 1
@@ -1511,7 +1559,7 @@ class StockDataOrchestrator:
             # Post-fetch validation: warn about incomplete data
             self._validate_post_fetch(ticker, ratio_df)
         else:
-            print(f"   ↳ Skipping financial data for index {ticker}")
+            logger.info("%s", f"   ↳ Skipping financial data for index {ticker}")
 
         self.processed_tickers.add(ticker)
         self.processing_stats['success'] += 1
@@ -1561,7 +1609,7 @@ class StockDataOrchestrator:
                 warnings.append(f"{col} {null_pct:.0f}% NULL")
         
         if warnings:
-            print(f"   ⚠️  DATA QUALITY [{ticker}]: {', '.join(warnings)}")
+            logger.warning("%s", f"   ⚠️  DATA QUALITY [{ticker}]: {', '.join(warnings)}")
     
     def _validate_price_continuity(self, ticker: str, price_df: pd.DataFrame,
                                     max_pct_change: float = 3.0) -> Optional[pd.DataFrame]:
@@ -1589,10 +1637,10 @@ class StockDataOrchestrator:
                 pct = abs((prices[i] - prices[i - 1]) / prices[i - 1])
                 if pct > max_pct_change:
                     date_str = str(price_df.iloc[i].get('date', f'row {i}'))
-                    print(f"   ⚠️  PRICE SPIKE REJECTED [{ticker}]: "
+                    logger.warning("%s", f"   ⚠️  PRICE SPIKE REJECTED [{ticker}]: "
                           f"{prices[i-1]:.2f} → {prices[i]:.2f} "
                           f"({pct*100:.0f}%) on {date_str}")
-                    print(f"   ⚠️  Skipping export — likely yfinance data corruption")
+                    logger.warning("%s", f"   ⚠️  Skipping export — likely yfinance data corruption")
                     return None
         
         return price_df
@@ -1614,33 +1662,40 @@ class StockDataOrchestrator:
         Returns:
             Tuple of (ticker, success, error_message or None)
         """
-        # Buffer all output for this ticker, then print atomically
+        # Buffer all output for this ticker, then emit atomically
         buffer = io.StringIO()
         thread_stdout = sys.stdout
         if isinstance(thread_stdout, _ThreadLocalStdout):
             thread_stdout.set_buffer(buffer)
-        
+        _set_thread_log_buffer(buffer)
+
         try:
-            print(f"\n{progress_info} Starting: {ticker}")
-            
+            logger.info("%s", f"\n{progress_info} Starting: {ticker}")
+
             success = self.process_ticker(ticker, force_full, prefer_ttm)
             result = (ticker, success, None)
-            
+
         except Exception as e:
             error_msg = str(e)
-            print(f"\n{progress_info} ✗ {ticker}: {error_msg}")
+            logger.error("%s", f"\n{progress_info} ✗ {ticker}: {error_msg}")
             self._update_stats('errors')
             self._add_failed_ticker(ticker, error_msg)
             result = (ticker, False, error_msg)
         finally:
             # Flush buffered output atomically
+            _clear_thread_log_buffer()
             if isinstance(thread_stdout, _ThreadLocalStdout):
                 thread_stdout.clear_buffer()
             output = buffer.getvalue()
             if output:
                 with self._print_lock:
-                    sys.stdout.write(output) if not isinstance(sys.stdout, _ThreadLocalStdout) else sys.__stdout__.write(output)
-                    sys.__stdout__.flush()
+                    target = (
+                        sys.__stdout__
+                        if isinstance(sys.stdout, _ThreadLocalStdout)
+                        else sys.stdout
+                    )
+                    target.write(output)
+                    target.flush()
         
         return result
     
@@ -1668,14 +1723,14 @@ class StockDataOrchestrator:
             max_workers = self.DEFAULT_MAX_WORKERS
         max_workers = min(max(1, max_workers), self.MAX_WORKERS_LIMIT)
 
-        print("\n" + "=" * 60)
-        print("STOCK DATA ORCHESTRATOR")
-        print("=" * 60)
-        print(f"Started: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-        print(f"Indices: {', '.join(self.indices)}")
-        print(f"TTM Preferred: {prefer_ttm}")
-        print(f"Parallel Mode: {'Enabled (' + str(max_workers) + ' workers)' if parallel else 'Disabled'}")
-        print("=" * 60)
+        logger.info("%s", "\n" + "=" * 60)
+        logger.info("%s", "STOCK DATA ORCHESTRATOR")
+        logger.info("%s", "=" * 60)
+        logger.info("%s", f"Started: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        logger.info("%s", f"Indices: {', '.join(self.indices)}")
+        logger.info("%s", f"TTM Preferred: {prefer_ttm}")
+        logger.info("%s", f"Parallel Mode: {'Enabled (' + str(max_workers) + ' workers)' if parallel else 'Disabled'}")
+        logger.info("%s", "=" * 60)
 
         # Get tickers
         if tickers is None:
@@ -1692,14 +1747,14 @@ class StockDataOrchestrator:
                 db_tickers = filter_blacklisted(db_tickers)
                 # Combine with fetched tickers, removing duplicates
                 all_tickers = list(set(tickers + db_tickers))
-                print(f"\n✓ Combined {len(tickers)} index tickers + {len(db_tickers)} DB tickers = {len(all_tickers)} unique")
+                logger.info("%s", f"\n✓ Combined {len(tickers)} index tickers + {len(db_tickers)} DB tickers = {len(all_tickers)} unique")
                 tickers = all_tickers
             except Exception as e:
-                print(f"⚠️  Could not fetch DB tickers: {e}")
+                logger.warning("%s", f"⚠️  Could not fetch DB tickers: {e}")
 
         tickers = self._repair_legacy_tickers(tickers)
 
-        print(f"\nProcessing {len(tickers)} tickers...")
+        logger.info("%s", f"\nProcessing {len(tickers)} tickers...")
 
         if parallel:
             self._run_parallel(tickers, force_full, prefer_ttm, max_workers)
@@ -1713,39 +1768,39 @@ class StockDataOrchestrator:
         # Summary
         elapsed_time = time.time() - start_time
 
-        print("\n" + "=" * 60)
-        print("PROCESSING COMPLETE")
-        print("=" * 60)
-        print(f"Finished: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-        print(f"Duration: {elapsed_time:.1f} seconds ({elapsed_time/60:.1f} minutes)")
+        logger.info("%s", "\n" + "=" * 60)
+        logger.info("%s", "PROCESSING COMPLETE")
+        logger.info("%s", "=" * 60)
+        logger.info("%s", f"Finished: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        logger.info("%s", f"Duration: {elapsed_time:.1f} seconds ({elapsed_time/60:.1f} minutes)")
         if parallel:
-            print(f"Mode: Parallel ({max_workers} workers)")
-        print(f"\nStatistics:")
-        print(f"  Total processed: {self.processing_stats['total']}")
-        print(f"  Successful:      {self.processing_stats['success']}")
-        print(f"  Skipped:         {self.processing_stats['skipped']}")
-        print(f"  Errors:          {self.processing_stats['errors']}")
-        print(f"  Blacklisted:     {self.processing_stats['blacklisted']}")
-        print("=" * 60)
+            logger.info("%s", f"Mode: Parallel ({max_workers} workers)")
+        logger.info("%s", f"\nStatistics:")
+        logger.info("%s", f"  Total processed: {self.processing_stats['total']}")
+        logger.info("%s", f"  Successful:      {self.processing_stats['success']}")
+        logger.info("%s", f"  Skipped:         {self.processing_stats['skipped']}")
+        logger.info("%s", f"  Errors:          {self.processing_stats['errors']}")
+        logger.info("%s", f"  Blacklisted:     {self.processing_stats['blacklisted']}")
+        logger.info("%s", "=" * 60)
 
         # Show blacklist summary
         bl_summary = self.blacklist.get_summary()
         if bl_summary['active'] > 0:
-            print(f"\nBlacklist Summary ({bl_summary['active']} active):")
+            logger.info("%s", f"\nBlacklist Summary ({bl_summary['active']} active):")
             for reason, count in bl_summary['by_reason'].items():
-                print(f"  {reason}: {count}")
+                logger.info("%s", f"  {reason}: {count}")
 
         # Show failed tickers for troubleshooting
         if self.failed_tickers:
-            print(f"\n" + "-" * 60)
-            print(f"FAILED TICKERS ({len(self.failed_tickers)}):")
-            print("-" * 60)
+            logger.info("%s", f"\n" + "-" * 60)
+            logger.info("%s", f"FAILED TICKERS ({len(self.failed_tickers)}):")
+            logger.info("%s", "-" * 60)
             for ticker, error_msg in self.failed_tickers:
                 # Truncate long error messages
                 if len(error_msg) > 80:
                     error_msg = error_msg[:77] + "..."
-                print(f"  {ticker}: {error_msg}")
-            print("-" * 60)
+                logger.info("%s", f"  {ticker}: {error_msg}")
+            logger.info("%s", "-" * 60)
 
         # Add failed tickers to stats for programmatic access
         self.processing_stats['failed_tickers'] = self.failed_tickers.copy()
@@ -1763,14 +1818,14 @@ class StockDataOrchestrator:
         """
         for i, ticker in enumerate(tickers, 1):
             try:
-                print(f"\n[{i}/{len(tickers)}]", end="")
+                logger.info("%s", f"\n[{i}/{len(tickers)}]")
                 self.process_ticker(ticker, force_full, prefer_ttm)
             except KeyboardInterrupt:
-                print("\n\n⚠️  Interrupted by user")
+                logger.warning("%s", "\n\n⚠️  Interrupted by user")
                 break
             except Exception as e:
                 error_msg = str(e)
-                print(f"\n   ✗ Unexpected error: {error_msg}")
+                logger.error("%s", f"\n   ✗ Unexpected error: {error_msg}")
                 traceback.print_exc()
                 self._add_failed_ticker(ticker, f"Unexpected: {error_msg[:50]}")
                 self.processing_stats['errors'] += 1
@@ -1792,14 +1847,14 @@ class StockDataOrchestrator:
         total = len(tickers)
         completed = 0
 
-        print(f"\n🚀 Starting parallel processing with {max_workers} workers...")
+        logger.info("%s", f"\n🚀 Starting parallel processing with {max_workers} workers...")
 
         # Warm up yfinance session to avoid thread-safety issues during initial setup
         try:
             import yfinance as yf
             _warmup = yf.download(tickers[0] if tickers else 'AAPL', 
                                   period='1d', auto_adjust=True, progress=False)
-            print(f"   ✓ Session initialized")
+            logger.info("%s", f"   ✓ Session initialized")
         except Exception:
             pass  # Non-critical, deduplication handles remaining edge cases
 
@@ -1830,15 +1885,15 @@ class StockDataOrchestrator:
                     try:
                         ticker_result, success, error_msg = future.result()
                         if success:
-                            print(f"   ✓ {ticker_result} completed ({completed}/{total})")
+                            logger.info("%s", f"   ✓ {ticker_result} completed ({completed}/{total})")
                         elif error_msg:
-                            print(f"   ✗ {ticker_result} failed: {error_msg[:50]}")
+                            logger.error("%s", f"   ✗ {ticker_result} failed: {error_msg[:50]}")
                     except Exception as e:
-                        print(f"   ✗ {ticker} exception: {e}")
+                        logger.error("%s", f"   ✗ {ticker} exception: {e}")
                         self._update_stats('errors')
 
         except KeyboardInterrupt:
-            print("\n\n⚠️  Interrupted by user - waiting for running tasks to complete...")
+            logger.warning("%s", "\n\n⚠️  Interrupted by user - waiting for running tasks to complete...")
             # ThreadPoolExecutor will wait for running tasks on context exit
         finally:
             # Restore original stdout
@@ -1859,9 +1914,9 @@ class StockDataOrchestrator:
         """
         from sqlalchemy import text as sa_text
 
-        print(f"\n{'='*60}")
-        print(f"STALE TICKER RETRY (>{stale_days_threshold} days old)")
-        print(f"{'='*60}")
+        logger.info("%s", f"\n{'='*60}")
+        logger.info("%s", f"STALE TICKER RETRY (>{stale_days_threshold} days old)")
+        logger.info("%s", f"{'='*60}")
 
         try:
             query = sa_text("""
@@ -1874,33 +1929,34 @@ class StockDataOrchestrator:
             """)
             stale_df = pd.read_sql(query, self.db_con, params={"threshold": stale_days_threshold})
         except Exception as e:
-            print(f"  Error querying stale tickers: {e}")
+            logger.info("%s", f"  Error querying stale tickers: {e}")
             return {'retried': 0}
 
         if stale_df.empty:
-            print("  No stale tickers found.")
+            logger.info("%s", "  No stale tickers found.")
             return {'retried': 0}
 
         # Filter out blacklisted
         stale_tickers = filter_blacklisted(stale_df['ticker'].tolist())
-        print(f"  Found {len(stale_tickers)} stale tickers to retry")
+        logger.info("%s", f"  Found {len(stale_tickers)} stale tickers to retry")
 
         retried = 0
         for ticker in stale_tickers:
             days = stale_df.loc[stale_df['ticker'] == ticker, 'days_stale'].iloc[0]
-            print(f"\n  Retrying {ticker} ({days} days stale)...")
+            logger.info("%s", f"\n  Retrying {ticker} ({days} days stale)...")
             try:
                 self.process_ticker(ticker, force_full=False, prefer_ttm=prefer_ttm)
                 retried += 1
             except Exception as e:
-                print(f"  Error retrying {ticker}: {e}")
+                logger.info("%s", f"  Error retrying {ticker}: {e}")
 
-        print(f"\n  Retried {retried}/{len(stale_tickers)} stale tickers.")
+        logger.info("%s", f"\n  Retried {retried}/{len(stale_tickers)} stale tickers.")
         return {'retried': retried, 'total_stale': len(stale_tickers)}
 
 
 def main():
     """Main entry point with CLI argument parsing."""
+    configure_orchestrator_logging(logging.INFO)
     parser = argparse.ArgumentParser(
         description='Stock Data Orchestrator - Fetch and process stock market data'
     )
@@ -1982,23 +2038,23 @@ def main():
     if args.show_fetch_status:
         orchestrator = StockDataOrchestrator(indices=args.indices)
         status = orchestrator.get_monthly_fetch_status()
-        print("\n" + "="*60)
-        print("WIKIPEDIA FETCH STATUS")
-        print("="*60)
-        print(f"Status: {status['status']}")
+        logger.info("%s", "\n" + "="*60)
+        logger.info("%s", "WIKIPEDIA FETCH STATUS")
+        logger.info("%s", "="*60)
+        logger.info("%s", f"Status: {status['status']}")
         if status.get('last_fetch'):
-            print(f"Last fetch: {status['last_fetch']}")
-            print(f"Month: {status.get('last_fetch_month', 'N/A')}")
-            print(f"Indices fetched: {', '.join(status.get('indices_fetched', []))}")
-        print(f"Will fetch Wikipedia on next run: {'Yes' if status.get('will_fetch_wikipedia', status.get('will_fetch', True)) else 'No (using database)'}")
-        print("="*60)
-        print("\nTo force a fresh Wikipedia fetch, use: --force-wikipedia")
+            logger.info("%s", f"Last fetch: {status['last_fetch']}")
+            logger.info("%s", f"Month: {status.get('last_fetch_month', 'N/A')}")
+            logger.info("%s", f"Indices fetched: {', '.join(status.get('indices_fetched', []))}")
+        logger.info("%s", f"Will fetch Wikipedia on next run: {'Yes' if status.get('will_fetch_wikipedia', status.get('will_fetch', True)) else 'No (using database)'}")
+        logger.info("%s", "="*60)
+        logger.info("%s", "\nTo force a fresh Wikipedia fetch, use: --force-wikipedia")
         return
 
     if args.list_indices:
-        print("\n" + "="*60)
-        print("AVAILABLE STOCK INDICES")
-        print("="*60)
+        logger.info("%s", "\n" + "="*60)
+        logger.info("%s", "AVAILABLE STOCK INDICES")
+        logger.info("%s", "="*60)
 
         # Group indices by region
         regions = {
@@ -2026,40 +2082,40 @@ def main():
         for region, codes in regions.items():
             valid_codes = [c for c in codes if c in available]
             if valid_codes:
-                print(f"\n{region}:")
+                logger.info("%s", f"\n{region}:")
                 for code in valid_codes:
-                    print(f"  {code:12} {available[code]}")
+                    logger.info("%s", f"  {code:12} {available[code]}")
 
-        print("\n" + "-"*60)
-        print("Market Indices (for benchmarking):")
+        logger.info("%s", "\n" + "-"*60)
+        logger.info("%s", "Market Indices (for benchmarking):")
         for name, symbol in fetcher.get_market_indices().items():
-            print(f"  {name:12} {symbol}")
+            logger.info("%s", f"  {name:12} {symbol}")
 
-        print("\n" + "-"*60)
-        print("Example commands:")
-        print("  # Fetch all European major indices:")
-        print("  python stock_orchestrator.py --indices DAX40 CAC40 FTSE100 AEX25 SMI FTSEMIB")
-        print("")
-        print("  # Fetch US + Scandinavia:")
-        print("  python stock_orchestrator.py --indices SP500 NASDAQ100 C25 OMX30 OMXH25")
-        print("")
-        print("  # Fetch everything (large dataset!):")
-        print("  python stock_orchestrator.py --indices SP500 NASDAQ100 DAX40 CAC40 FTSE100 C25 OMX30 SMI FTSEMIB AEX25")
+        logger.info("%s", "\n" + "-"*60)
+        logger.info("%s", "Example commands:")
+        logger.info("%s", "  # Fetch all European major indices:")
+        logger.info("%s", "  python stock_orchestrator.py --indices DAX40 CAC40 FTSE100 AEX25 SMI FTSEMIB")
+        logger.info("%s", "")
+        logger.info("%s", "  # Fetch US + Scandinavia:")
+        logger.info("%s", "  python stock_orchestrator.py --indices SP500 NASDAQ100 C25 OMX30 OMXH25")
+        logger.info("%s", "")
+        logger.info("%s", "  # Fetch everything (large dataset!):")
+        logger.info("%s", "  python stock_orchestrator.py --indices SP500 NASDAQ100 DAX40 CAC40 FTSE100 C25 OMX30 SMI FTSEMIB AEX25")
         return
 
     if args.show_blacklist:
         manager = get_blacklist_manager()
         summary = manager.get_summary()
-        print("\nBlacklist Summary:")
-        print("-" * 40)
-        print(f"Total entries: {summary['total']}")
-        print(f"Active: {summary['active']}")
-        print(f"By reason: {summary['by_reason']}")
+        logger.info("%s", "\nBlacklist Summary:")
+        logger.info("%s", "-" * 40)
+        logger.info("%s", f"Total entries: {summary['total']}")
+        logger.info("%s", f"Active: {summary['active']}")
+        logger.info("%s", f"By reason: {summary['by_reason']}")
         if summary['active'] > 0:
-            print("\nActive blacklisted tickers:")
+            logger.info("%s", "\nActive blacklisted tickers:")
             for ticker in summary['active_tickers']:
                 details = manager.get_blacklist_details(ticker)
-                print(f"  {ticker}: {details.get('reason')} - {details.get('details', '')[:40]}")
+                logger.info("%s", f"  {ticker}: {details.get('reason')} - {details.get('details', '')[:40]}")
         return
 
     # Run orchestrator
@@ -2082,7 +2138,7 @@ def main():
             tickers = db_interactions.import_ticker_list()
             tickers = filter_blacklisted(tickers)
         except Exception as e:
-            print(f"Error fetching database tickers: {e}")
+            logger.info("%s", f"Error fetching database tickers: {e}")
             return
     else:
         tickers = args.ticker if args.ticker else None
@@ -2136,6 +2192,8 @@ def run_with_indices(indices=None, tickers=None, force_full=False, prefer_ttm=Tr
         # Run specific tickers in parallel:
         stats = run_with_indices(tickers=['AAPL', 'MSFT', 'GOOGL', 'AMZN'], parallel=True)
     """
+    configure_orchestrator_logging(logging.INFO)
+
     if indices is None:
         indices = ['C25', 'SP500', 'DAX40', 'CAC40', 'FTSE100', 'AEX25', 'SMI', 'FTSEMIB', 'IBEX35', 'BEL20', 'ATX']
 

@@ -73,7 +73,9 @@ Keep `DB_HOST=db` for containerized runs (`docker compose exec ...`).
 For host-local runs (`python stock_orchestrator.py` from your terminal), set
 `DB_HOST=127.0.0.1` (or `localhost`) so MySQL resolves outside Docker networking.
 
-4. Start the Docker environment:
+4. Start the Docker environment from the **repository root** (the folder that
+   contains `docker-compose.yml`) in a host terminal:
+
     ```bash
     docker compose --env-file dev.env up -d db app ml
     ```
@@ -81,10 +83,75 @@ For host-local runs (`python stock_orchestrator.py` from your terminal), set
     - The `db` container initializes MySQL from `database_backup.sql` when that file
       exists in the repository root.
     - If no backup file is present, the container falls back to `database_files/ddl.sql`.
+    - On Windows, use PowerShell or Windows Terminal in the project folder.
+      Docker Desktop → container → Exec is only for one-off commands inside an
+      already-running service.
     - On Windows, ensure Docker Desktop uses the **WSL2 backend** and that GPU support
       is enabled before starting the `ml` service.
+    - After changing GPU compose settings, recreate the ML containers so the
+      NVIDIA runtime and `NVIDIA_DRIVER_CAPABILITIES=compute,utility` are applied:
+
+      ```powershell
+      docker compose --env-file dev.env up -d --force-recreate ml
+      docker compose --env-file dev.env exec ml nvidia-smi
+      docker compose --env-file dev.env exec ml python -c "from gpu_runtime_utils import diagnose_gpu_runtime; import json; print(json.dumps(diagnose_gpu_runtime(), indent=2))"
+      ```
+
+      TensorFlow logs such as `Cannot dlopen some GPU libraries` /
+      `Skipping registering GPU devices` have two different meanings:
+
+      - `nvidia-smi` fails inside `ml` → Docker Desktop / WSL2 did not pass
+        the GPU into the container. Enable Settings → Resources → WSL
+        integration for the distro you use, then recreate `ml`.
+      - `nvidia-smi` works (for example an RTX 5080) but
+        `physical_gpus` is still `[]` → passthrough is fine. Official
+        `tensorflow/tensorflow:2.21.0-gpu` is CUDA 12.5 / cuDNN 9.3 and
+        does not include Blackwell (`sm_120`) kernels, so TensorFlow
+        refuses to register the device. RF / XGB / Ridge / SVR keep
+        running on CPU. LSTM / TCN need a CUDA 12.8+ or CUDA 13 TF
+        build before they can use a 50-series card.
+
+5. If this database was created from an older schema, expand
+   `model_hyperparameters.model_type` so `ridge` / `svr` rows can be saved
+   (fresh installs from the updated `ddl.sql` already include these values):
+
+    PowerShell does not accept `<` redirection. Use one of these:
+
+    ```powershell
+    Get-Content database_files/migrate_add_ridge_svr.sql -Raw |
+      docker compose --env-file dev.env exec -T db mysql -ustock_user -pstock_pass stock_portefolio_builder
+    ```
+
+    ```powershell
+    docker compose --env-file dev.env exec db mysql -ustock_user -pstock_pass stock_portefolio_builder -e "ALTER TABLE model_hyperparameters MODIFY COLUMN model_type ENUM('rf','xgb','lstm','tcn','ridge','svr') NOT NULL COMMENT 'Model type';"
+    ```
+
+    Bash / WSL can still use `<` if you prefer:
+
+    ```bash
+    docker compose --env-file dev.env exec -T db mysql -ustock_user -pstock_pass stock_portefolio_builder < database_files/migrate_add_ridge_svr.sql
+    ```
+
+    Replace the user/password/database with the values from your `dev.env`.
+    MySQL requires the password **immediately after `-p` with no space**:
+    `-pstock_pass` works, `-p stock_pass` or `-p DB_PASSWORD` does not
+    (the client then prints its help text instead of running SQL).
+    Safer: use `-p` alone and type the password when prompted.
 
 ## Usage
+
+### Where to run commands
+
+| Goal | Where | Why |
+|------|--------|-----|
+| `docker compose up / exec / logs` | Host terminal in the repo root (PowerShell, Windows Terminal, or WSL). Docker Desktop's own terminal also works **if its cwd is the repo**. | Compose reads `docker-compose.yml` and `dev.env` from the host. |
+| Data fetch, Streamlit, portfolio, unit tests | `docker compose exec app ...` | `app` has the base Python 3.12 runtime and `DB_HOST=db`. |
+| Training / prediction / GPU smoke | `docker compose exec ml ...` | `ml` has TensorFlow / Keras Tuner / XGBoost and GPU passthrough. |
+| One-off SQL | `docker compose exec db mysql ...` (PowerShell: pipe `Get-Content file.sql -Raw \|`, not `<`) | Talks to MySQL inside the network. Do not run Python pipeline scripts here. |
+
+Do **not** start a second stack from a random directory. Do **not** run
+`model_trainer.py` on the Windows host unless `DB_HOST=127.0.0.1` and the ML
+deps are installed locally.
 
 ### Docker-first Commands
 
@@ -100,6 +167,9 @@ docker compose exec ml python model_trainer.py
 
 # Generate predictions
 docker compose exec ml python price_predictor.py
+
+# Predict one ticker after a smoke train (runs even if a forecast already exists)
+docker compose exec ml python price_predictor.py --ticker AAPL
 
 # Build the portfolio
 docker compose exec app python portfolio_builder.py
@@ -183,12 +253,52 @@ results = train_and_validate_models(
 from price_predictor import run_predictions
 
 summary = run_predictions(max_prediction_age_days=1, investment_years=7)
+summary = run_predictions(tickers=['AAPL'])
+```
+
+```bash
+docker compose exec ml python price_predictor.py --ticker AAPL
+docker compose exec ml python price_predictor.py --ticker AAPL NOVO-B.CO --years 7
 ```
 
 `price_predictor.py` is cache-first: it rebuilds models only from valid cached hyperparameters.
 If any required cache entry is missing, stale, or invalid, the ticker returns an explicit status such
 as `training_required` or `cache_invalidated` and prediction stops for that ticker instead of tuning
 models inside the prediction phase. Run `model_trainer.py` first to refresh missing caches.
+
+The JSON run summary reports the **future window only** (`last_actual_price`,
+`last_forecast_price`, `forecast_return_pct`). Do not read `first_price` as the
+oldest historical close — that is how a split-adjusted AAPL start near $10 used
+to look like a path to $900.
+
+Recursive 90-day forecasts shrink toward the historical close-to-close mean and
+cap the compounded path to the **tighter** of:
+
+- `n * mean ± z * std * sqrt(n)` (`PredictionConfig.max_compounded_z`)
+- an absolute horizon cap of ±25% over 90 days, scaled by `sqrt(n / 90)`
+  (`SPB_MAX_HORIZON_RETURN`, default `0.25`)
+
+Price-level features (`sma_*`, price `std_Div_*`, Bollinger width, `vwap`,
+`atr_14`, valuation ratios) are **frozen at the last actual value** for the
+future window so a rising predicted close cannot feed itself. Returns, RSI/MACD,
+and return-based volatility still update.
+
+The JSON also reports a **short-horizon ranking score** that should be used
+instead of `forecast_return_pct`:
+
+| Field | Meaning |
+|------|---------|
+| `short_horizon_return_pct` | Price change over the first 10 forecast days (`SPB_SHORT_HORIZON_DAYS`) |
+| `short_horizon_mean_daily_pct` / `ranking_score` | Mean daily ensemble return over that window |
+| `path_shape` | `two_way`, `one_way_up/down`, or `pinned_up/down` |
+| `pinned_to_rail` | True if the 90-day path sat on the ±25% abs cap or a ±20% one-way rail |
+| `ranking_eligible` | `false` when `pinned_to_rail` — do not treat the 90-day % as alpha |
+
+`[PATH]` log lines include `shape`, `rail`, `eligible`, and `score`. `portfolio_builder`
+skips any ticker with `pinned_to_rail` and ranks the rest on the short-horizon
+return, not the 90-day terminal %. Single-name weight cap is 25% on 10+ names
+and rises on small books (`1.6 / N`, hard cap 70%) so a 4-name run is not forced
+to 25/25/25/25. Do not size positions off `forecast_return_pct`.
 
 If cached flat-model rows (`rf`, `xgb`, `ridge`, `svr`) need to be reconciled after a preprocessing
 contract change, use the supported admin command instead of an ad hoc script:
@@ -295,15 +405,42 @@ Configure in `dev.env`:
 
 ### Running The Tests
 
-Run from the repo root with the `fetch_Stock_data_3_12` environment activated
-(or any environment installed from `requirements_PY_3_12.txt` plus `pytest`).
+Run from the repo root. The `app` image has no TensorFlow, so any test class
+that imports `ml_builder` is skipped there (`SkipTest: TensorFlow is not installed`).
+Cache-helper tests do **not** need TensorFlow and should be run in `app`.
+`ml_builder` tests must run in `ml`.
+
+```powershell
+# Cache / HP helpers (no TensorFlow) — use this for friedman_mse remap checks
+docker compose --env-file dev.env exec app python -m pytest tests/unit/test_model_cache_utils_units.py -v -rs
+
+# Full unit suite in app (TF-backed classes skip on purpose)
+docker compose --env-file dev.env exec app python -m pytest tests/unit -v -rs
+
+# ML-backed unit tests (needs TensorFlow in the `ml` image)
+docker compose --env-file dev.env exec ml python -m pytest tests/unit/test_ml_builder_units.py::TestSvrFitHelpers tests/unit/test_ml_builder_units.py::TestSklearnCacheContract -v -rs
+```
+
+If `ml` prints `/usr/bin/python: No module named pytest`, the running image
+was built before pytest was installed into the image. Bind-mounts update
+code, not `site-packages`. A **failed** `build ml` followed by `up -d ml`
+keeps the old image — you must get a successful build, then recreate:
+
+```powershell
+docker compose --env-file dev.env build ml
+docker compose --env-file dev.env up -d --force-recreate ml
+docker compose --env-file dev.env exec ml python -c "import pytest; print(pytest.__version__)"
+docker compose --env-file dev.env exec ml python -m pytest tests/unit/test_ml_builder_units.py::TestPredictionStabilization tests/unit/test_ml_builder_units.py::TestHistoricalPredictionState -v -rs
+```
+
+Do not `pip install pytest` by hand inside a running container unless you are
+prototyping. It is pinned in `requirements_PY_3_12.txt` and
+`requirements_PY_3_12_ml.txt`, and `Dockerfile.ml.gpu` also installs it
+explicitly so the image smoke-check cannot miss it.
 
 ```bash
-# Full unit suite (fast, no database or GPU needed — such tests skip themselves)
+# Host / conda
 pytest tests/unit
-
-# Verbose: one line per test
-pytest tests/unit -v
 
 # Verbose + show WHY skipped tests were skipped
 pytest tests/unit -v -rs
@@ -382,6 +519,18 @@ docker compose exec ml python model_trainer.py --max-age 0
 
 # Limit a run to the first N stocks (useful for testing changes)
 docker compose exec ml python model_trainer.py --max-age 0 --max-stocks 2
+
+# Train specific liquid tickers (skips the untrained queue head)
+docker compose exec ml python model_trainer.py --max-age 0 --ticker AAPL NOVO-B.CO
+```
+
+**Generating predictions** — `price_predictor.py` rebuilds models from cached
+hyperparameters. Use `--ticker` after a smoke train so you do not walk the
+full stale-prediction queue:
+
+```bash
+docker compose exec ml python price_predictor.py
+docker compose exec ml python price_predictor.py --ticker AAPL
 ```
 
 **Data quality audit and repair** (run when results look off, or monthly):
