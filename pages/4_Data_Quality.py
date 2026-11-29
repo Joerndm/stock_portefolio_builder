@@ -26,6 +26,11 @@ import gui_data
 st.title("🩺 Data Quality Monitor")
 st.caption("Live health checks against the stock database")
 
+with st.sidebar:
+    if st.button("↻ Refresh Checks", use_container_width=True):
+        gui_data.get_data_quality_summary.clear()
+        st.rerun()
+
 # ─── Load data ───────────────────────────────────────────────────────
 with st.spinner("Running data quality checks..."):
     dq = gui_data.get_data_quality_summary()
@@ -123,7 +128,9 @@ else:
         height=400
     )
     st.info(
-        f"Run `python batch_refresh_ttm.py --execute` to recalculate TTM data and ratios for these tickers."
+        "Run `python validate_stock_data.py` followed by "
+        "`python repair_cohort_planner.py --report data_validation_report.json` "
+        "to audit and plan ticker-scoped repairs."
     )
 
 # ─── Missing Quarterly ───────────────────────────────────────────────
@@ -162,4 +169,4 @@ with info_cols[1]:
     )
 
 st.markdown("---")
-st.caption("Data refreshes every hour. Click ↻ to force refresh.")
+st.caption("Data refreshes every hour. Click **↻ Refresh Checks** in the sidebar to force refresh.")

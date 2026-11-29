@@ -55,8 +55,9 @@ st.markdown("""
 dashboard = st.Page("pages/1_Dashboard.py", title="Dashboard", icon="📊", default=True)
 builder = st.Page("pages/2_Portfolio_Builder.py", title="Portfolio Builder", icon="🔧")
 explorer = st.Page("pages/3_Stock_Explorer.py", title="Stock Explorer", icon="📈")
+quality = st.Page("pages/4_Data_Quality.py", title="Data Quality", icon="🩺")
 
-pg = st.navigation([dashboard, builder, explorer])
+pg = st.navigation([dashboard, builder, explorer, quality])
 
 # ─── Sidebar branding ───────────────────────────────────────────────
 with st.sidebar:
