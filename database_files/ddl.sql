@@ -601,7 +601,7 @@ DROP TABLE IF EXISTS `model_hyperparameters`;
 CREATE TABLE IF NOT EXISTS `model_hyperparameters` (
   `hp_id` INT AUTO_INCREMENT,
   `ticker` VARCHAR(255) NOT NULL COMMENT 'Stock ticker symbol',
-  `model_type` ENUM('rf', 'xgb', 'lstm', 'tcn') NOT NULL COMMENT 'Model type',
+  `model_type` ENUM('rf', 'xgb', 'lstm', 'tcn', 'ridge', 'svr') NOT NULL COMMENT 'Model type',
   `tuning_date` TIMESTAMP DEFAULT CURRENT_TIMESTAMP COMMENT 'When tuning was performed',
   
   -- Hyperparameters stored as JSON for flexibility
