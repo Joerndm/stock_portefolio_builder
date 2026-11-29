@@ -1808,8 +1808,9 @@ class StockDataOrchestrator:
         # Warm up yfinance session to avoid thread-safety issues during initial setup
         try:
             import yfinance as yf
-            _warmup = yf.download(tickers[0] if tickers else 'AAPL', 
-                                  period='1d', auto_adjust=True, progress=False)
+            _warmup = yf.Ticker(tickers[0] if tickers else 'AAPL').history(
+                period='1d', auto_adjust=True, actions=False
+            )
             print(f"   ✓ Session initialized")
         except Exception:
             pass  # Non-critical, deduplication handles remaining edge cases
