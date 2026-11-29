@@ -200,6 +200,14 @@ def fetch_stock_standard_data(stock_symbol = ""):
     except KeyError as e:
         raise KeyError("Could not transform stock_info to a pandas dataframe") from e
 
+def _normalize_yfinance_dates(date_series):
+    """Normalize yfinance timestamps to tz-naive midnight preserving exchange calendar dates."""
+    normalized = pd.to_datetime(date_series)
+    if getattr(normalized.dt, "tz", None) is not None:
+        normalized = normalized.dt.tz_localize(None)
+    return normalized.dt.normalize()
+
+
 def fetch_stock_price_data(stock_ticker="", start_date=(datetime.datetime.now() - relativedelta(years=15))):
     """
     Fetches stock data using yfinance for the given stock symbols and returns a pandas DataFrame.
@@ -231,16 +239,18 @@ def fetch_stock_price_data(stock_ticker="", start_date=(datetime.datetime.now() 
     requested_ticker = canonicalize_ticker(stock_ticker)
 
     try:
-        # Fetch the stock data for the ticker
-        # Use lock to prevent yfinance thread-safety issues (shared session/crumb
-        # can cause data for one ticker to be returned for another ticker's request)
+        # Fetch the stock data via Ticker.history() rather than yf.download().
+        # In yfinance >=1.x, yf.download() calls new_session() and replaces the shared
+        # curl_cffi session on every call, triggering repeated 10s DNS timeouts on subsequent
+        # tickers that yfinance misreports as "possibly delisted".
         max_download_attempts = 2
         stock_price_data = pd.DataFrame()
         for attempt in range(max_download_attempts):
             with _yfinance_download_lock:
-                stock_price_data = yf.download(
-                    requested_ticker, start=start_date,
-                    auto_adjust=True, progress=False
+                stock_price_data = yf.Ticker(requested_ticker).history(
+                    start=start_date,
+                    auto_adjust=True,
+                    actions=False,
                 )
             if stock_price_data is not None and not getattr(stock_price_data, "empty", True):
                 break
@@ -287,6 +297,7 @@ def fetch_stock_price_data(stock_ticker="", start_date=(datetime.datetime.now() 
             "Close": "close_Price",
             "Volume": "trade_Volume",
         })
+        stock_price_data_df["date"] = _normalize_yfinance_dates(stock_price_data_df["date"])
         stock_price_data_df = stock_price_data_df.rename_axis(None, axis=1)
     except KeyError:
         raise
@@ -870,12 +881,13 @@ def calculate_and_export_beta(stock_ticker, stock_price_df=None,
             continue
         
         try:
-            # Fetch index price data
+            # Fetch index price data via Ticker.history() to avoid yf.download() session churn
             start_date = datetime.datetime.now() - relativedelta(years=years)
             with _yfinance_download_lock:
-                idx_data = yf.download(
-                    yf_symbol, start=start_date,
-                    auto_adjust=True, progress=False
+                idx_data = yf.Ticker(yf_symbol).history(
+                    start=start_date,
+                    auto_adjust=True,
+                    actions=False,
                 )
             
             if idx_data.empty:
@@ -905,6 +917,7 @@ def calculate_and_export_beta(stock_ticker, stock_price_df=None,
                 date_col: "date",
                 "Close": "close_Price",
             })
+            idx_df["date"] = _normalize_yfinance_dates(idx_df["date"])
 
             if "close_Price" not in idx_df.columns or idx_df.empty:
                 continue

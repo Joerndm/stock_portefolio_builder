@@ -420,11 +420,15 @@ class TestCalculatePeriodReturns(unittest.TestCase):
 
 
 class TestFetchStockPriceDataRetry(unittest.TestCase):
-    """Test lightweight retry behavior in fetch_stock_price_data."""
+    """Test lightweight retry and date normalization behavior in fetch_stock_price_data."""
 
     @staticmethod
-    def _sample_yf_frame():
-        dates = pd.DatetimeIndex([pd.Timestamp("2025-01-02"), pd.Timestamp("2025-01-03")], name="Date")
+    def _sample_yf_frame(tz=None):
+        dates = pd.DatetimeIndex(
+            [pd.Timestamp("2025-01-02"), pd.Timestamp("2025-01-03")],
+            tz=tz,
+            name="Date",
+        )
         return pd.DataFrame(
             {
                 "Open": [100.0, 101.0],
@@ -438,49 +442,56 @@ class TestFetchStockPriceDataRetry(unittest.TestCase):
 
     @patch("stock_data_fetch.time.sleep")
     @patch("stock_data_fetch.yf.Ticker")
-    @patch("stock_data_fetch.yf.download")
-    def test_succeeds_on_first_attempt_without_sleep(self, mock_download, mock_ticker, mock_sleep):
-        mock_download.return_value = self._sample_yf_frame()
-        mock_ticker.return_value.info = {"symbol": "AAPL", "currency": "USD"}
+    def test_succeeds_on_first_attempt_without_sleep(self, mock_ticker, mock_sleep):
+        ticker_instance = MagicMock()
+        ticker_instance.history.return_value = self._sample_yf_frame(tz="Europe/London")
+        ticker_instance.info = {"symbol": "BARC.L", "currency": "GBp"}
+        mock_ticker.return_value = ticker_instance
 
-        result = stock_data_fetch.fetch_stock_price_data("AAPL")
+        result = stock_data_fetch.fetch_stock_price_data("BARC.L")
 
         self.assertEqual(len(result), 2)
-        self.assertEqual(mock_download.call_count, 1)
+        self.assertEqual(ticker_instance.history.call_count, 1)
         mock_sleep.assert_not_called()
+        # Timezone-aware exchange timestamps must normalize to tz-naive midnight preserving calendar date
+        self.assertIsNone(result["date"].dt.tz)
+        self.assertEqual(result.loc[0, "date"], pd.Timestamp("2025-01-02"))
 
     @patch("stock_data_fetch.time.sleep")
     @patch("stock_data_fetch.yf.Ticker")
-    @patch("stock_data_fetch.yf.download")
-    def test_retries_once_when_first_download_is_empty(self, mock_download, mock_ticker, mock_sleep):
+    def test_retries_once_when_first_download_is_empty(self, mock_ticker, mock_sleep):
         empty_df = pd.DataFrame(
             columns=["Open", "High", "Low", "Close", "Volume"],
             index=pd.DatetimeIndex([], name="Date"),
         )
-        mock_download.side_effect = [empty_df, self._sample_yf_frame()]
-        mock_ticker.return_value.info = {"symbol": "AAPL", "currency": "USD"}
+        ticker_instance = MagicMock()
+        ticker_instance.history.side_effect = [empty_df, self._sample_yf_frame(tz="America/New_York")]
+        ticker_instance.info = {"symbol": "AAPL", "currency": "USD"}
+        mock_ticker.return_value = ticker_instance
 
         result = stock_data_fetch.fetch_stock_price_data("AAPL")
 
         self.assertEqual(len(result), 2)
-        self.assertEqual(mock_download.call_count, 2)
+        self.assertEqual(ticker_instance.history.call_count, 2)
         mock_sleep.assert_called_once_with(1)
+        self.assertIsNone(result["date"].dt.tz)
 
     @patch("stock_data_fetch.time.sleep")
     @patch("stock_data_fetch.yf.Ticker")
-    @patch("stock_data_fetch.yf.download")
-    def test_returns_empty_after_retry_exhaustion(self, mock_download, mock_ticker, mock_sleep):
+    def test_returns_empty_after_retry_exhaustion(self, mock_ticker, mock_sleep):
         empty_df = pd.DataFrame(
             columns=["Open", "High", "Low", "Close", "Volume"],
             index=pd.DatetimeIndex([], name="Date"),
         )
-        mock_download.side_effect = [empty_df, empty_df]
-        mock_ticker.return_value.info = {"symbol": "INVALID", "currency": "USD"}
+        ticker_instance = MagicMock()
+        ticker_instance.history.side_effect = [empty_df, empty_df]
+        ticker_instance.info = {"symbol": "INVALID", "currency": "USD"}
+        mock_ticker.return_value = ticker_instance
 
         result = stock_data_fetch.fetch_stock_price_data("INVALID")
 
         self.assertTrue(result.empty)
-        self.assertEqual(mock_download.call_count, 2)
+        self.assertEqual(ticker_instance.history.call_count, 2)
         mock_sleep.assert_called_once_with(1)
 
 

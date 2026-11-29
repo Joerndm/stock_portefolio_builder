@@ -494,6 +494,38 @@ class TTMFinancialCalculator:
             
         return result
     
+    @staticmethod
+    def _align_statement_column(
+        statement_df: pd.DataFrame,
+        column_candidates: Tuple[str, ...],
+        target_index: pd.Index,
+    ) -> np.ndarray:
+        """Align the first available column from statement_df onto target_index by fiscal date."""
+        if statement_df is None or statement_df.empty:
+            return np.full(len(target_index), np.nan, dtype=float)
+
+        selected_col = next((col for col in column_candidates if col in statement_df.columns), None)
+        if selected_col is None:
+            return np.full(len(target_index), np.nan, dtype=float)
+
+        target_dates = pd.to_datetime(target_index, errors='coerce')
+        if getattr(target_dates, 'tz', None) is not None:
+            target_dates = target_dates.tz_localize(None)
+        target_dates = target_dates.normalize()
+
+        source_dates = pd.to_datetime(statement_df.index, errors='coerce')
+        if getattr(source_dates, 'tz', None) is not None:
+            source_dates = source_dates.tz_localize(None)
+        source_dates = source_dates.normalize()
+
+        series = pd.Series(
+            pd.to_numeric(statement_df[selected_col], errors='coerce').to_numpy(dtype=float),
+            index=source_dates,
+        )
+        series = series[~series.index.isna()]
+        series = series[~series.index.duplicated(keep='last')]
+        return series.reindex(target_dates).to_numpy(dtype=float)
+
     def _calculate_ratios_from_annual(
         self,
         symbol: str,
@@ -557,20 +589,16 @@ class TTMFinancialCalculator:
             else:
                 annual_metrics['revenue'] = np.nan
             
-            if not bs_annual.empty:
-                if 'Stockholders Equity' in bs_annual.columns:
-                    annual_metrics['equity'] = bs_annual['Stockholders Equity'].values
-                elif 'Total Equity Gross Minority Interest' in bs_annual.columns:
-                    annual_metrics['equity'] = bs_annual['Total Equity Gross Minority Interest'].values
-                else:
-                    annual_metrics['equity'] = np.nan
-            else:
-                annual_metrics['equity'] = np.nan
-                
-            if not cf_annual.empty and 'Free Cash Flow' in cf_annual.columns:
-                annual_metrics['fcf'] = cf_annual['Free Cash Flow'].values
-            else:
-                annual_metrics['fcf'] = np.nan
+            annual_metrics['equity'] = self._align_statement_column(
+                bs_annual,
+                ('Stockholders Equity', 'Total Equity Gross Minority Interest'),
+                income_annual.index,
+            )
+            annual_metrics['fcf'] = self._align_statement_column(
+                cf_annual,
+                ('Free Cash Flow',),
+                income_annual.index,
+            )
             
             # Calculate per share metrics using historical share counts
             annual_metrics['eps'] = self._safe_divide(annual_metrics['net_income'].values, annual_metrics['shares'].values)
