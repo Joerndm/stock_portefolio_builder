@@ -155,7 +155,7 @@ Notes:
 - Future predictions recalculate dynamic features day-by-day
 - Ensemble weights optimized on validation set performance
 """
-import os, shutil, time, io, sys
+import os, shutil, time, sys
 import datetime
 import tempfile
 import warnings
@@ -251,9 +251,20 @@ TUNER_CHECKPOINT_RESTORE_EXCEPTIONS = (
     tf.errors.NotFoundError,
 )
 
-# Force UTF-8 logging globally
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="ignore")
-sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="ignore")
+def _configure_utf8_stream(stream):
+    """Configure an existing stdio stream for UTF-8 without wrapping capture streams."""
+    reconfigure = getattr(stream, "reconfigure", None)
+    if callable(reconfigure):
+        try:
+            reconfigure(encoding="utf-8", errors="ignore")
+        except (AttributeError, OSError, ValueError):
+            pass
+    return stream
+
+
+# Force UTF-8 logging globally when running against reconfigurable stdio streams
+_configure_utf8_stream(sys.stdout)
+_configure_utf8_stream(sys.stderr)
 
 
 def _coerce_hparam_choice(value, allowed_values, default):

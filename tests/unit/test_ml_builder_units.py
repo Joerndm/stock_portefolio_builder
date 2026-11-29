@@ -1104,6 +1104,28 @@ class TestHistoricalPredictionState(MLBuilderDependencyTestCase):
         self.assertAlmostEqual(first_future_close, actual_close * 1.01, places=3)
 
 
+class TestUtf8StreamConfiguration(MLBuilderDependencyTestCase):
+    """Regression tests for safe UTF-8 stdio configuration without breaking pytest capture."""
+
+    def test_reconfigures_stdio_stream_in_place(self):
+        stream = MagicMock()
+        result = ml_builder._configure_utf8_stream(stream)
+        self.assertIs(result, stream)
+        stream.reconfigure.assert_called_once_with(encoding="utf-8", errors="ignore")
+
+    def test_leaves_capture_stream_without_reconfigure_untouched(self):
+        class FakeCaptureStream:
+            def __init__(self):
+                self.buffer = MagicMock()
+                self.buffer.closed = False
+
+        capture_stream = FakeCaptureStream()
+        result = ml_builder._configure_utf8_stream(capture_stream)
+        self.assertIs(result, capture_stream)
+        self.assertFalse(capture_stream.buffer.closed)
+        capture_stream.buffer.close.assert_not_called()
+
+
 def run_unit_tests():
     """Run all unit tests and return results"""
     loader = unittest.TestLoader()
@@ -1129,6 +1151,7 @@ def run_unit_tests():
     suite.addTests(loader.loadTestsFromTestCase(TestSequenceAlignmentHelpers))
     suite.addTests(loader.loadTestsFromTestCase(TestSvrFitHelpers))
     suite.addTests(loader.loadTestsFromTestCase(TestHistoricalPredictionState))
+    suite.addTests(loader.loadTestsFromTestCase(TestUtf8StreamConfiguration))
     
     runner = unittest.TextTestRunner(verbosity=2)
     result = runner.run(suite)
