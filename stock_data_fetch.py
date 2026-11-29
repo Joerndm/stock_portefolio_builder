@@ -70,7 +70,11 @@ import pandas as pd
 import yfinance as yf
 import pandas_ta as ta
 
-from financial_data_utils import calculate_available_annual_ratios, ensure_current_liabilities_column
+from financial_data_utils import (
+    calculate_available_annual_ratios,
+    ensure_current_liabilities_column,
+    ensure_total_liabilities_column,
+)
 
 # Suppress yfinance HTTP error noise (401 Invalid Crumb, etc.)
 # Actual errors are still caught and handled by our retry logic
@@ -230,11 +234,18 @@ def fetch_stock_price_data(stock_ticker="", start_date=(datetime.datetime.now() 
         # Fetch the stock data for the ticker
         # Use lock to prevent yfinance thread-safety issues (shared session/crumb
         # can cause data for one ticker to be returned for another ticker's request)
-        with _yfinance_download_lock:
-            stock_price_data = yf.download(
-                requested_ticker, start=start_date,
-                auto_adjust=True, progress=False
-            )
+        max_download_attempts = 2
+        stock_price_data = pd.DataFrame()
+        for attempt in range(max_download_attempts):
+            with _yfinance_download_lock:
+                stock_price_data = yf.download(
+                    requested_ticker, start=start_date,
+                    auto_adjust=True, progress=False
+                )
+            if stock_price_data is not None and not getattr(stock_price_data, "empty", True):
+                break
+            if attempt < max_download_attempts - 1:
+                time.sleep(1)
 
     except KeyError as e:
         raise KeyError(f"Stock ticker '{requested_ticker}' is invalid or not found.") from e
@@ -1228,6 +1239,7 @@ def fetch_stock_financial_data(stock_symbol = ""):
             balancesheet_df = balancesheet_df.reset_index()
             # Rename the index column to Date
             balancesheet_df = balancesheet_df.rename(columns={"index": "Date"})
+            balancesheet_df = ensure_total_liabilities_column(balancesheet_df)
             balancesheet_df = ensure_current_liabilities_column(balancesheet_df)
             if _is_financial_sector:
                 if "Current Assets" not in balancesheet_df.columns:

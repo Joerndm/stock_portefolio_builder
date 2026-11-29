@@ -1059,6 +1059,7 @@ class StockDataOrchestrator:
             calculate_ttm_from_quarterly,
             merge_quarterly_data
         )
+        from financial_data_utils import populate_quarterly_per_share_metrics
         
         try:
             print(f"   → Processing quarterly data for {ticker}")
@@ -1077,6 +1078,10 @@ class StockDataOrchestrator:
             # Track the latest quarter and count for metadata update
             latest_quarter_end = None
             total_quarters = 0
+            merged_income = pd.DataFrame()
+            existing_quarters = 0
+            merged_bs = pd.DataFrame()
+            merged_cf = pd.DataFrame()
             
             # 1. Fetch quarterly income statement from yfinance
             quarterly_income = self.quarterly_fetcher.fetch_quarterly_income_statement(ticker)
@@ -1098,26 +1103,6 @@ class StockDataOrchestrator:
                     merged_income = calculate_ttm_from_quarterly(
                         merged_income, ticker, statement_type='income'
                     )
-                
-                # Export to database (delete-then-insert pattern already in export function)
-                try:
-                    if not merged_income.empty:
-                        db_interactions.export_quarterly_income_stmt(merged_income)
-                        new_quarters = len(merged_income) - existing_quarters
-                        if new_quarters > 0:
-                            print(f"   ↳ Added {new_quarters} new quarters (total: {len(merged_income)})")
-                        
-                        # Track for metadata
-                        total_quarters = len(merged_income)
-                        if 'fiscal_quarter_end' in merged_income.columns:
-                            latest_quarter_end = merged_income['fiscal_quarter_end'].max()
-                            # Convert to date if it's a datetime/timestamp
-                            if hasattr(latest_quarter_end, 'date'):
-                                latest_quarter_end = latest_quarter_end.date()
-                            elif hasattr(latest_quarter_end, 'to_pydatetime'):
-                                latest_quarter_end = latest_quarter_end.to_pydatetime().date()
-                except Exception as e:
-                    print(f"   ↳ Could not export quarterly income: {e}")
             
             # 2. Fetch quarterly balance sheet from yfinance
             quarterly_bs = self.quarterly_fetcher.fetch_quarterly_balance_sheet(ticker)
@@ -1129,12 +1114,6 @@ class StockDataOrchestrator:
                 )
                 
                 merged_bs = merge_quarterly_data(db_bs, transformed_bs, ticker)
-                
-                try:
-                    if not merged_bs.empty:
-                        db_interactions.export_quarterly_balancesheet(merged_bs)
-                except Exception as e:
-                    print(f"   ↳ Could not export quarterly balance sheet: {e}")
             
             # 3. Fetch quarterly cash flow from yfinance
             quarterly_cf = self.quarterly_fetcher.fetch_quarterly_cash_flow(ticker)
@@ -1151,10 +1130,42 @@ class StockDataOrchestrator:
                     merged_cf = calculate_ttm_from_quarterly(
                         merged_cf, ticker, statement_type='cashflow'
                     )
-                
+
+            # Populate cross-statement per-share metrics (EPS TTM, BVPS, FCF/OCF per share)
+            if not merged_income.empty:
+                merged_income, merged_bs, merged_cf = populate_quarterly_per_share_metrics(
+                    merged_income, merged_bs, merged_cf
+                )
+
+            # Export quarterly tables to database
+            if not merged_income.empty:
                 try:
-                    if not merged_cf.empty:
-                        db_interactions.export_quarterly_cashflow(merged_cf)
+                    db_interactions.export_quarterly_income_stmt(merged_income)
+                    new_quarters = len(merged_income) - existing_quarters
+                    if new_quarters > 0:
+                        print(f"   ↳ Added {new_quarters} new quarters (total: {len(merged_income)})")
+                    
+                    # Track for metadata
+                    total_quarters = len(merged_income)
+                    if 'fiscal_quarter_end' in merged_income.columns:
+                        latest_quarter_end = merged_income['fiscal_quarter_end'].max()
+                        # Convert to date if it's a datetime/timestamp
+                        if hasattr(latest_quarter_end, 'date'):
+                            latest_quarter_end = latest_quarter_end.date()
+                        elif hasattr(latest_quarter_end, 'to_pydatetime'):
+                            latest_quarter_end = latest_quarter_end.to_pydatetime().date()
+                except Exception as e:
+                    print(f"   ↳ Could not export quarterly income: {e}")
+
+            if merged_bs is not None and not merged_bs.empty:
+                try:
+                    db_interactions.export_quarterly_balancesheet(merged_bs)
+                except Exception as e:
+                    print(f"   ↳ Could not export quarterly balance sheet: {e}")
+
+            if merged_cf is not None and not merged_cf.empty:
+                try:
+                    db_interactions.export_quarterly_cashflow(merged_cf)
                 except Exception as e:
                     print(f"   ↳ Could not export quarterly cash flow: {e}")
             

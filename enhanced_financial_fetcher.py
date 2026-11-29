@@ -38,6 +38,8 @@ import pandas as pd
 import numpy as np
 import yfinance as yf
 
+from financial_data_utils import populate_quarterly_per_share_metrics
+
 # Optional: Financial Modeling Prep API key (free tier: 250 requests/day)
 # Register at: https://financialmodelingprep.com/developer/docs/
 FMP_API_KEY = os.environ.get('FMP_API_KEY', '')
@@ -370,6 +372,7 @@ class QuarterlyFinancialFetcher:
             # Spaced versions
             'Total Assets': 'total_assets',
             'Total Liabilities Net Minority Interest': 'total_liabilities',
+            'Total Non Current Liabilities Net Minority Interest': 'non_current_liabilities',
             'Total Equity Gross Minority Interest': 'total_equity',
             'Stockholders Equity': 'stockholders_equity',  # Don't duplicate, use different name
             'Current Assets': 'current_assets',
@@ -387,6 +390,7 @@ class QuarterlyFinancialFetcher:
             # Non-spaced versions
             'TotalAssets': 'total_assets',
             'TotalLiabilitiesNetMinorityInterest': 'total_liabilities',
+            'TotalNonCurrentLiabilitiesNetMinorityInterest': 'non_current_liabilities',
             'TotalEquityGrossMinorityInterest': 'total_equity',
             'StockholdersEquity': 'stockholders_equity',  # Don't duplicate
             'CurrentAssets': 'current_assets',
@@ -409,6 +413,25 @@ class QuarterlyFinancialFetcher:
         # If we don't have total_equity but have stockholders_equity, use that
         if 'total_equity' not in df.columns and 'stockholders_equity' in df.columns:
             df['total_equity'] = df['stockholders_equity']
+
+        # Derive total_liabilities when yfinance omits Total Liabilities Net Minority Interest
+        total_liab = (
+            pd.to_numeric(df['total_liabilities'], errors='coerce')
+            if 'total_liabilities' in df.columns
+            else pd.Series(np.nan, index=df.index, dtype='float64')
+        )
+        if 'current_liabilities' in df.columns and 'non_current_liabilities' in df.columns:
+            total_liab = total_liab.fillna(
+                pd.to_numeric(df['current_liabilities'], errors='coerce')
+                + pd.to_numeric(df['non_current_liabilities'], errors='coerce')
+            )
+        if 'total_assets' in df.columns and 'total_equity' in df.columns:
+            total_liab = total_liab.fillna(
+                pd.to_numeric(df['total_assets'], errors='coerce')
+                - pd.to_numeric(df['total_equity'], errors='coerce')
+            )
+        if total_liab.notna().any():
+            df['total_liabilities'] = total_liab
             
         return df
     
@@ -851,7 +874,8 @@ def calculate_ttm_from_quarterly(quarterly_df: pd.DataFrame, ticker: str,
     # Columns that should be summed for TTM (flow metrics)
     if statement_type == 'income':
         ttm_columns = ['revenue_q', 'gross_profit_q', 'operating_income_q', 
-                       'net_income_q', 'ebitda_q', 'ebit_q', 
+                       'net_income_q', 'eps_basic_q', 'eps_diluted_q',
+                       'ebitda_q', 'ebit_q', 
                        'interest_expense_q', 'rd_expense_q', 'sga_expense_q',
                        'cost_of_revenue_q']
     elif statement_type == 'cashflow':
@@ -871,6 +895,9 @@ def calculate_ttm_from_quarterly(quarterly_df: pd.DataFrame, ticker: str,
             rolling_sum = df[col].rolling(window=4, min_periods=3).sum()
             rolling_count = df[col].rolling(window=4, min_periods=3).count()
             df[ttm_col] = rolling_sum * (4.0 / rolling_count)
+
+    if statement_type == 'income':
+        df, _, _ = populate_quarterly_per_share_metrics(df)
     
     # Calculate growth rates
     if statement_type == 'income' and 'revenue_ttm' in df.columns:
