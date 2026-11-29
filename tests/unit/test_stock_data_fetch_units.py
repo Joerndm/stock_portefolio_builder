@@ -419,6 +419,71 @@ class TestCalculatePeriodReturns(unittest.TestCase):
                                   f"{col} should not have extreme positive returns")
 
 
+class TestFetchStockPriceDataRetry(unittest.TestCase):
+    """Test lightweight retry behavior in fetch_stock_price_data."""
+
+    @staticmethod
+    def _sample_yf_frame():
+        dates = pd.DatetimeIndex([pd.Timestamp("2025-01-02"), pd.Timestamp("2025-01-03")], name="Date")
+        return pd.DataFrame(
+            {
+                "Open": [100.0, 101.0],
+                "High": [102.0, 103.0],
+                "Low": [99.0, 100.0],
+                "Close": [101.0, 102.0],
+                "Volume": [1_000_000, 1_100_000],
+            },
+            index=dates,
+        )
+
+    @patch("stock_data_fetch.time.sleep")
+    @patch("stock_data_fetch.yf.Ticker")
+    @patch("stock_data_fetch.yf.download")
+    def test_succeeds_on_first_attempt_without_sleep(self, mock_download, mock_ticker, mock_sleep):
+        mock_download.return_value = self._sample_yf_frame()
+        mock_ticker.return_value.info = {"symbol": "AAPL", "currency": "USD"}
+
+        result = stock_data_fetch.fetch_stock_price_data("AAPL")
+
+        self.assertEqual(len(result), 2)
+        self.assertEqual(mock_download.call_count, 1)
+        mock_sleep.assert_not_called()
+
+    @patch("stock_data_fetch.time.sleep")
+    @patch("stock_data_fetch.yf.Ticker")
+    @patch("stock_data_fetch.yf.download")
+    def test_retries_once_when_first_download_is_empty(self, mock_download, mock_ticker, mock_sleep):
+        empty_df = pd.DataFrame(
+            columns=["Open", "High", "Low", "Close", "Volume"],
+            index=pd.DatetimeIndex([], name="Date"),
+        )
+        mock_download.side_effect = [empty_df, self._sample_yf_frame()]
+        mock_ticker.return_value.info = {"symbol": "AAPL", "currency": "USD"}
+
+        result = stock_data_fetch.fetch_stock_price_data("AAPL")
+
+        self.assertEqual(len(result), 2)
+        self.assertEqual(mock_download.call_count, 2)
+        mock_sleep.assert_called_once_with(1)
+
+    @patch("stock_data_fetch.time.sleep")
+    @patch("stock_data_fetch.yf.Ticker")
+    @patch("stock_data_fetch.yf.download")
+    def test_returns_empty_after_retry_exhaustion(self, mock_download, mock_ticker, mock_sleep):
+        empty_df = pd.DataFrame(
+            columns=["Open", "High", "Low", "Close", "Volume"],
+            index=pd.DatetimeIndex([], name="Date"),
+        )
+        mock_download.side_effect = [empty_df, empty_df]
+        mock_ticker.return_value.info = {"symbol": "INVALID", "currency": "USD"}
+
+        result = stock_data_fetch.fetch_stock_price_data("INVALID")
+
+        self.assertTrue(result.empty)
+        self.assertEqual(mock_download.call_count, 2)
+        mock_sleep.assert_called_once_with(1)
+
+
 def run_unit_tests():
     """Run all unit tests and return results"""
     loader = unittest.TestLoader()
@@ -433,6 +498,7 @@ def run_unit_tests():
     suite.addTests(loader.loadTestsFromTestCase(TestCalculateRatios))
     suite.addTests(loader.loadTestsFromTestCase(TestCalculateMovingAverages))
     suite.addTests(loader.loadTestsFromTestCase(TestCalculatePeriodReturns))
+    suite.addTests(loader.loadTestsFromTestCase(TestFetchStockPriceDataRetry))
     
     runner = unittest.TextTestRunner(verbosity=2)
     result = runner.run(suite)

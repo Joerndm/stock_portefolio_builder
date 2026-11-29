@@ -33,7 +33,10 @@ from enhanced_financial_fetcher import (
     QuarterlyFinancialFetcher,
     fetch_quarterly_financial_data
 )
-from financial_data_utils import calculate_available_annual_ratios
+from financial_data_utils import (
+    calculate_available_annual_ratios,
+    populate_quarterly_per_share_metrics,
+)
 
 
 class TTMFinancialCalculator:
@@ -251,6 +254,10 @@ class TTMFinancialCalculator:
                             # Also get balance sheet and cash flow from database
                             db_bs = db_interactions.import_quarterly_balancesheet_data(symbol)
                             db_cf = db_interactions.import_quarterly_cashflow_data(symbol)
+                            db_income, db_bs, db_cf = populate_quarterly_per_share_metrics(
+                                db_income, db_bs, db_cf
+                            )
+                            result['income_data'] = db_income
                             result['balance_sheet'] = db_bs
                             result['cash_flow'] = db_cf
                             
