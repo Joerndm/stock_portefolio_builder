@@ -5,6 +5,7 @@ scipy>=1.12.0
 scikit-learn>=1.4.0
 python-dateutil==2.8.2
 yfinance>=0.2.40
+pandas-ta
 lxml>=5.0.0
 SQLAlchemy>=2.0.30
 mysql-connector-python>=8.3.0

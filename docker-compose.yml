@@ -60,14 +60,17 @@ services:
               capabilities: [gpu]
 
 # Notes:
+#   - ml-scheduler runs data refresh -> train -> predict on boot and every
+#     SCHEDULER_INTERVAL_HOURS so newly started stacks pull fresh stock data
+#     automatically before retraining and predicting.
 #   - Do NOT run heavy manual training in the `ml` service while a scheduler
 #     cycle is training: both would compete for the same GPU. Check what the
 #     scheduler is doing first:  docker compose logs -f ml-scheduler
-#   - Tune the cadence via the SCHEDULER_* environment variables below.
+#   - Tune the cadence via the DATA_REFRESH_* / SCHEDULER_* environment variables below.
 #   - MAX_STOCKS_PER_CYCLE=25 spreads the initial full-retrain backlog across
 #     cycles instead of one multi-day marathon. Once the backlog is cleared,
 #     raise it or remove it.
- 
+
   ml-scheduler:
     build:
       context: .
@@ -83,6 +86,9 @@ services:
       DB_PASSWORD: ${DB_PASSWORD:-stock_pass}
       DB_NAME: ${DB_NAME:-stock_portefolio_builder}
       SCHEDULER_INTERVAL_HOURS: "6"
+      DATA_REFRESH_ENABLED: "true"
+      DATA_REFRESH_WORKERS: "3"
+      DATA_REFRESH_UPDATE_ONLY: "true"
       TRAIN_MAX_AGE_DAYS: "30"
       PREDICT_MAX_AGE_DAYS: "1"
       MAX_STOCKS_PER_CYCLE: "25"
