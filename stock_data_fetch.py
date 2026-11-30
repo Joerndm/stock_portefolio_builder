@@ -208,6 +208,67 @@ def _normalize_yfinance_dates(date_series):
     return normalized.dt.normalize()
 
 
+def _is_transient_yfinance_error(exc: Exception) -> bool:
+    """Return True when an exception indicates a transient network, DNS, TLS, or rate-limit error."""
+    if isinstance(exc, (ConnectionError, TimeoutError)):
+        return True
+    exc_name = type(exc).__name__.lower()
+    if any(token in exc_name for token in ("connection", "dns", "timeout", "proxy", "ssl")):
+        return True
+    msg = str(exc).lower()
+    transient_markers = (
+        "curl: (6)",
+        "curl: (7)",
+        "curl: (28)",
+        "curl: (35)",
+        "curl: (52)",
+        "curl: (56)",
+        "could not resolve host",
+        "failed to connect",
+        "timed out",
+        "connection reset",
+        "temporarily unavailable",
+        "too many requests",
+        "429",
+    )
+    return any(marker in msg for marker in transient_markers)
+
+
+def _fetch_yfinance_history(
+    requested_ticker: str,
+    start_date,
+    max_empty_attempts: int = 2,
+    max_error_attempts: int = 3,
+):
+    """Fetch price history via yf.Ticker.history() with retries on empty responses and transient network errors."""
+    empty_attempts = 0
+    error_attempts = 0
+    stock_price_data = pd.DataFrame()
+
+    while True:
+        try:
+            with _yfinance_download_lock:
+                stock_price_data = yf.Ticker(requested_ticker).history(
+                    start=start_date,
+                    auto_adjust=True,
+                    actions=False,
+                )
+        except Exception as exc:
+            if _is_transient_yfinance_error(exc) and error_attempts < max_error_attempts - 1:
+                error_attempts += 1
+                time.sleep(error_attempts)
+                continue
+            raise
+
+        if stock_price_data is not None and not getattr(stock_price_data, "empty", True):
+            return stock_price_data
+
+        empty_attempts += 1
+        if empty_attempts >= max_empty_attempts:
+            return stock_price_data
+        time.sleep(1)
+
+
 def fetch_stock_price_data(stock_ticker="", start_date=(datetime.datetime.now() - relativedelta(years=15))):
     """
     Fetches stock data using yfinance for the given stock symbols and returns a pandas DataFrame.
@@ -243,19 +304,10 @@ def fetch_stock_price_data(stock_ticker="", start_date=(datetime.datetime.now() 
         # In yfinance >=1.x, yf.download() calls new_session() and replaces the shared
         # curl_cffi session on every call, triggering repeated 10s DNS timeouts on subsequent
         # tickers that yfinance misreports as "possibly delisted".
-        max_download_attempts = 2
-        stock_price_data = pd.DataFrame()
-        for attempt in range(max_download_attempts):
-            with _yfinance_download_lock:
-                stock_price_data = yf.Ticker(requested_ticker).history(
-                    start=start_date,
-                    auto_adjust=True,
-                    actions=False,
-                )
-            if stock_price_data is not None and not getattr(stock_price_data, "empty", True):
-                break
-            if attempt < max_download_attempts - 1:
-                time.sleep(1)
+        stock_price_data = _fetch_yfinance_history(
+            requested_ticker=requested_ticker,
+            start_date=start_date,
+        )
 
     except KeyError as e:
         raise KeyError(f"Stock ticker '{requested_ticker}' is invalid or not found.") from e
@@ -758,33 +810,21 @@ def calculate_momentum(stock_price_data_df):
         raise KeyError("Could not create new columns in the spicified dataframe") from e
 
     try:
-        # Use vectorized operations to calculate momentum more efficiently
-        stock_price_data_df["price_change"] = stock_price_data_df["close_Price"] - stock_price_data_df["close_Price"].shift(1)
-        stock_price_data_df["momentum"] = 0.0
-        
-        # Create momentum tracking
-        for i in range(1, len(stock_price_data_df)):
-            prev_idx = stock_price_data_df.index[i-1]
-            curr_idx = stock_price_data_df.index[i]
-            
-            if stock_price_data_df.loc[curr_idx, "price_change"] >= 0:  # Price went up or stayed same
-                if stock_price_data_df.loc[prev_idx, "momentum"] <= 0:
-                    stock_price_data_df.loc[curr_idx, "momentum"] = 1
-                else:
-                    stock_price_data_df.loc[curr_idx, "momentum"] = stock_price_data_df.loc[prev_idx, "momentum"] + 1
-            else:  # Price went down
-                if stock_price_data_df.loc[prev_idx, "momentum"] >= 0:
-                    stock_price_data_df.loc[curr_idx, "momentum"] = -1
-                else:
-                    stock_price_data_df.loc[curr_idx, "momentum"] = stock_price_data_df.loc[prev_idx, "momentum"] - 1
-                    
-            # Create print statement per 250 rows processed
-            if i % 250 == 0:
-                print(f"Processed {i} rows, out of {len(stock_price_data_df)} rows.")
-        
-        # Drop the temporary price_change column
-        stock_price_data_df = stock_price_data_df.drop(columns=["price_change"])
-        
+        # Compute consecutive up/down streak over a NumPy array instead of per-row .loc lookups
+        price_changes = (
+            stock_price_data_df["close_Price"] - stock_price_data_df["close_Price"].shift(1)
+        ).to_numpy(dtype=float)
+        momentum = np.zeros(len(price_changes), dtype=float)
+
+        prev_momentum = 0.0
+        for i in range(1, len(price_changes)):
+            if price_changes[i] >= 0:  # Price went up or stayed same
+                prev_momentum = 1.0 if prev_momentum <= 0 else prev_momentum + 1.0
+            else:  # Price went down (or NaN, matching original `>= 0` branch)
+                prev_momentum = -1.0 if prev_momentum >= 0 else prev_momentum - 1.0
+            momentum[i] = prev_momentum
+
+        stock_price_data_df["momentum"] = momentum
         print("Momentum calculated successfully.")
 
     except KeyError as e:
@@ -881,14 +921,12 @@ def calculate_and_export_beta(stock_ticker, stock_price_df=None,
             continue
         
         try:
-            # Fetch index price data via Ticker.history() to avoid yf.download() session churn
+            # Fetch index price data via Ticker.history() with transient network retries
             start_date = datetime.datetime.now() - relativedelta(years=years)
-            with _yfinance_download_lock:
-                idx_data = yf.Ticker(yf_symbol).history(
-                    start=start_date,
-                    auto_adjust=True,
-                    actions=False,
-                )
+            idx_data = _fetch_yfinance_history(
+                requested_ticker=yf_symbol,
+                start_date=start_date,
+            )
             
             if idx_data.empty:
                 continue

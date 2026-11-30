@@ -329,5 +329,75 @@ class TestStockDataOrchestratorDatabaseStartup(unittest.TestCase):
         self.assertIn("Set DB_HOST, DB_USER, DB_PASSWORD", hint)
 
 
+class TestStockDataOrchestratorRunScope(unittest.TestCase):
+    """Verify explicit --ticker scoping vs. full-universe DB expansion in run()."""
+
+    def _make_orchestrator(self):
+        orchestrator = stock_orchestrator.StockDataOrchestrator.__new__(stock_orchestrator.StockDataOrchestrator)
+        orchestrator.indices = ["SP500"]
+        orchestrator.processing_stats = {
+            "total": 0,
+            "success": 0,
+            "skipped": 0,
+            "errors": 0,
+            "blacklisted": 0,
+        }
+        orchestrator.failed_tickers = []
+        orchestrator.blacklist = Mock()
+        orchestrator.blacklist.get_summary.return_value = {"active": 0, "by_reason": {}}
+        orchestrator._repair_legacy_tickers = Mock(side_effect=lambda tickers: list(tickers))
+        orchestrator._run_sequential = Mock()
+        orchestrator._run_parallel = Mock()
+        orchestrator.retry_stale_tickers = Mock()
+        return orchestrator
+
+    @patch("stock_orchestrator.db_interactions.import_ticker_list")
+    @patch("stock_orchestrator.filter_blacklisted", side_effect=lambda t: list(t))
+    def test_run_with_explicit_tickers_does_not_expand_to_all_db_tickers(
+        self,
+        _mock_filter,
+        mock_import_tickers,
+    ):
+        orchestrator = self._make_orchestrator()
+
+        orchestrator.run(tickers=["AAPL", "MSFT"], force_full=False, parallel=False)
+
+        mock_import_tickers.assert_not_called()
+        orchestrator._run_sequential.assert_called_once_with(["AAPL", "MSFT"], False, True)
+        orchestrator.retry_stale_tickers.assert_not_called()
+
+    @patch("stock_orchestrator.db_interactions.import_ticker_list", return_value=["MSFT", "KO"])
+    @patch("stock_orchestrator.filter_blacklisted", side_effect=lambda t: list(t))
+    def test_run_without_explicit_tickers_unions_db_tickers_and_retries_stale(
+        self,
+        _mock_filter,
+        mock_import_tickers,
+    ):
+        orchestrator = self._make_orchestrator()
+        orchestrator.get_symbols = Mock(return_value=pd.DataFrame({"Symbol": ["AAPL", "MSFT"]}))
+
+        orchestrator.run(tickers=None, force_full=False, parallel=False)
+
+        mock_import_tickers.assert_called_once()
+        processed = orchestrator._run_sequential.call_args.args[0]
+        self.assertEqual(set(processed), {"AAPL", "MSFT", "KO"})
+        orchestrator.retry_stale_tickers.assert_called_once_with(stale_days_threshold=7, prefer_ttm=True)
+
+    @patch("stock_orchestrator.db_interactions.import_ticker_list")
+    @patch("stock_orchestrator.filter_blacklisted", side_effect=lambda t: list(t))
+    def test_run_with_explicit_tickers_and_retry_stale_true_runs_stale_retry(
+        self,
+        _mock_filter,
+        mock_import_tickers,
+    ):
+        orchestrator = self._make_orchestrator()
+
+        orchestrator.run(tickers=["AAPL", "KO"], force_full=False, parallel=False, retry_stale=True)
+
+        mock_import_tickers.assert_not_called()
+        orchestrator._run_sequential.assert_called_once_with(["AAPL", "KO"], False, True)
+        orchestrator.retry_stale_tickers.assert_called_once_with(stale_days_threshold=7, prefer_ttm=True)
+
+
 if __name__ == "__main__":
     unittest.main()
