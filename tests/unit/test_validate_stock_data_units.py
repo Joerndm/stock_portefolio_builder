@@ -104,7 +104,7 @@ class TestValidateStockData(unittest.TestCase):
             if "FROM stock_cash_flow_data WHERE ticker IN ('AAPL') GROUP BY ticker" in normalized_sql:
                 return pd.DataFrame({"ticker": ["AAPL"], "cnt": [4], "null_fcf": [0], "null_fcfps": [0]})
 
-            if "FROM stock_ratio_data WHERE ticker IN ('AAPL') GROUP BY ticker" in normalized_sql:
+            if "FROM stock_ratio_data WHERE ticker IN ('AAPL') GROUP BY ticker" in normalized_sql and "MIN(p_s)" in normalized_sql:
                 return pd.DataFrame({
                     "ticker": ["AAPL"],
                     "cnt": [150],
@@ -129,8 +129,9 @@ class TestValidateStockData(unittest.TestCase):
             if "FROM stock_cashflow_quarterly WHERE ticker IN ('AAPL') GROUP BY ticker" in normalized_sql:
                 return pd.DataFrame({"ticker": ["AAPL"], "qtrs": [4]})
 
-            if "FROM stock_ratio_data r JOIN stock_price_data p" in normalized_sql:
-                self.assertIn("WHERE r.ticker IN ('AAPL')", normalized_sql)
+            if "MAX(date) AS ratio_end" in normalized_sql and "MAX(date) AS price_end" in normalized_sql:
+                self.assertIn("FROM stock_ratio_data WHERE ticker IN ('AAPL') GROUP BY ticker", normalized_sql)
+                self.assertIn("FROM stock_price_data WHERE ticker IN ('AAPL') GROUP BY ticker", normalized_sql)
                 return pd.DataFrame(columns=["ticker", "ratio_end", "price_end"])
 
             if "FROM stock_income_stmt_data i WHERE i.ticker IN ('AAPL') GROUP BY i.ticker" in normalized_sql:
@@ -249,7 +250,7 @@ class TestValidateStockData(unittest.TestCase):
             if "FROM stock_cashflow_quarterly" in normalized_sql and "GROUP BY ticker" in normalized_sql:
                 return pd.DataFrame({"ticker": ["AAPL"], "qtrs": [4]})
 
-            if "FROM stock_ratio_data r JOIN stock_price_data p" in normalized_sql:
+            if "MAX(date) AS ratio_end" in normalized_sql and "MAX(date) AS price_end" in normalized_sql:
                 return pd.DataFrame(columns=["ticker", "ratio_end", "price_end"])
 
             if "FROM stock_income_stmt_data i" in normalized_sql and "GROUP BY i.ticker" in normalized_sql:

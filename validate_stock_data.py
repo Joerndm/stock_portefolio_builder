@@ -484,14 +484,20 @@ def validate_all(selected_tickers: Optional[Sequence[str]] = None, report_file: 
 
     ratio_lag = run_query(engine, """
         SELECT r.ticker,
-               MAX(r.date) as ratio_end,
-               MAX(p.date) as price_end
-        FROM stock_ratio_data r
-        JOIN stock_price_data p ON r.ticker = p.ticker
-        {where_clause}
-        GROUP BY r.ticker
-        HAVING DATEDIFF(MAX(p.date), MAX(r.date)) > 30
-    """.format(where_clause=_where_ticker_condition(selected_tickers, "r.ticker")))
+               r.ratio_end,
+               p.price_end
+        FROM (
+            SELECT ticker, MAX(date) AS ratio_end
+            FROM stock_ratio_data{where_clause}
+            GROUP BY ticker
+        ) r
+        JOIN (
+            SELECT ticker, MAX(date) AS price_end
+            FROM stock_price_data{where_clause}
+            GROUP BY ticker
+        ) p ON r.ticker = p.ticker
+        WHERE DATEDIFF(p.price_end, r.ratio_end) > 30
+    """.format(where_clause=_where_ticker_condition(selected_tickers, "ticker")))
     log(f"  Ratio lags price by >30d: {len(ratio_lag)} tickers")
     for _, row in ratio_lag.iterrows():
         r_end = row["ratio_end"]

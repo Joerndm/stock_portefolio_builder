@@ -202,6 +202,23 @@ class TestCalculateMomentum(unittest.TestCase):
                 self.assertLess(mean_momentum, 0, 
                               "Decreasing prices should have negative momentum")
 
+    def test_exact_streak_values_and_non_default_index(self):
+        """Verify exact consecutive streak values, flat-price handling, shift(1), and non-default index."""
+        df = pd.DataFrame(
+            {'close_Price': [100.0, 102.0, 102.0, 105.0, 101.0, 99.0, 100.0]},
+            index=[10, 20, 30, 40, 50, 60, 70],
+        )
+        result = stock_data_fetch.calculate_momentum(df.copy())
+
+        # Unshifted streaks: [0.0, 1.0, 2.0, 3.0, -1.0, -2.0, 1.0]
+        # After shift(1):    [NaN, 0.0, 1.0, 2.0, 3.0, -1.0, -2.0]
+        self.assertTrue(pd.isna(result.loc[10, 'momentum']))
+        self.assertEqual(
+            result['momentum'].iloc[1:].tolist(),
+            [0.0, 1.0, 2.0, 3.0, -1.0, -2.0],
+        )
+        self.assertNotIn('price_change', result.columns)
+
 
 class TestAddVolumeIndicators(unittest.TestCase):
     """Test suite for add_volume_indicators function"""
@@ -493,6 +510,41 @@ class TestFetchStockPriceDataRetry(unittest.TestCase):
         self.assertTrue(result.empty)
         self.assertEqual(ticker_instance.history.call_count, 2)
         mock_sleep.assert_called_once_with(1)
+
+    @patch("stock_data_fetch.time.sleep")
+    @patch("stock_data_fetch.yf.Ticker")
+    def test_retries_on_transient_curl_connection_and_dns_errors(self, mock_ticker, mock_sleep):
+        class FakeCurlDNSError(Exception):
+            pass
+
+        ticker_instance = MagicMock()
+        ticker_instance.history.side_effect = [
+            ConnectionError("Failed to perform, curl: (7) Failed to connect to query2.finance.yahoo.com:443"),
+            FakeCurlDNSError("Failed to perform, curl: (6) Could not resolve host: query1.finance.yahoo.com"),
+            self._sample_yf_frame(tz="Europe/London"),
+        ]
+        ticker_instance.info = {"symbol": "AAF.L", "currency": "GBp"}
+        mock_ticker.return_value = ticker_instance
+
+        result = stock_data_fetch.fetch_stock_price_data("AAF.L")
+
+        self.assertEqual(len(result), 2)
+        self.assertEqual(ticker_instance.history.call_count, 3)
+        self.assertEqual([call.args[0] for call in mock_sleep.call_args_list], [1, 2])
+        self.assertIsNone(result["date"].dt.tz)
+
+    @patch("stock_data_fetch.time.sleep")
+    @patch("stock_data_fetch.yf.Ticker")
+    def test_does_not_retry_non_transient_errors(self, mock_ticker, mock_sleep):
+        ticker_instance = MagicMock()
+        ticker_instance.history.side_effect = ValueError("Malformed request payload")
+        mock_ticker.return_value = ticker_instance
+
+        with self.assertRaises(ValueError):
+            stock_data_fetch.fetch_stock_price_data("AAPL")
+
+        self.assertEqual(ticker_instance.history.call_count, 1)
+        mock_sleep.assert_not_called()
 
 
 def run_unit_tests():

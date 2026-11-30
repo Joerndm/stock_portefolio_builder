@@ -1657,7 +1657,8 @@ class StockDataOrchestrator:
     
     def run(self, tickers: List[str] = None, force_full: bool = False,
             prefer_ttm: bool = True, force_wikipedia: bool = False,
-            parallel: bool = False, max_workers: int = None) -> Dict:
+            parallel: bool = False, max_workers: int = None,
+            retry_stale: Optional[bool] = None) -> Dict:
         """
         Run the complete data pipeline.
         
@@ -1668,6 +1669,9 @@ class StockDataOrchestrator:
             force_wikipedia: Force fresh Wikipedia fetch (ignore monthly cache)
             parallel: Enable parallel processing with ThreadPoolExecutor
             max_workers: Number of parallel workers (default: 5, max: 10)
+            retry_stale: Whether to run retry_stale_tickers() after the main pass.
+                Defaults to True for full-universe incremental runs (tickers is None)
+                and False for explicit ticker subsets.
             
         Returns:
             Dictionary with processing statistics
@@ -1689,15 +1693,16 @@ class StockDataOrchestrator:
         print("=" * 60)
 
         # Get tickers
-        if tickers is None:
+        explicit_tickers = tickers is not None
+        if not explicit_tickers:
             symbols_df = self.get_symbols(force_wikipedia=force_wikipedia)
             tickers = symbols_df['Symbol'].tolist()
         else:
             # Filter provided tickers against blacklist
             tickers = filter_blacklisted(tickers)
 
-        # Also add existing database tickers if doing updates
-        if not force_full:
+        # Also add existing database tickers when running full-universe incremental updates
+        if not force_full and not explicit_tickers:
             try:
                 db_tickers = db_interactions.import_ticker_list()
                 db_tickers = filter_blacklisted(db_tickers)
@@ -1717,8 +1722,9 @@ class StockDataOrchestrator:
         else:
             self._run_sequential(tickers, force_full, prefer_ttm)
 
-        # Auto-retry stale tickers after main processing
-        if not force_full:
+        # Auto-retry stale tickers after full-universe updates (not narrow --ticker runs)
+        should_retry_stale = (not force_full and not explicit_tickers) if retry_stale is None else retry_stale
+        if should_retry_stale:
             self.retry_stale_tickers(stale_days_threshold=7, prefer_ttm=prefer_ttm)
         
         # Summary
@@ -2105,7 +2111,8 @@ def main():
         prefer_ttm=not args.no_ttm,
         force_wikipedia=args.force_wikipedia,
         parallel=not args.no_parallel,
-        max_workers=args.workers
+        max_workers=args.workers,
+        retry_stale=(not args.force_full) if args.update_only else None,
     )
 
 def run_with_indices(indices=None, tickers=None, force_full=False, prefer_ttm=True, 
