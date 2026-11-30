@@ -238,17 +238,27 @@ def get_data_quality_summary() -> Dict:
         engine.dispose()
 
 
+def _load_active_blacklist() -> set:
+    """Return uppercased active blacklisted tickers, or an empty set if unavailable."""
+    try:
+        from blacklist_manager import BlacklistManager  # pylint: disable=import-outside-toplevel
+        return {str(t).upper() for t in BlacklistManager().get_blacklist(active_only=True)}
+    except Exception:  # pylint: disable=broad-exception-caught
+        return set()
+
+
 def _run_data_quality_queries(engine) -> Dict:
     """Execute all data quality queries (split out for finally-safe disposal)."""
-    from sqlalchemy import text as sa_text
+    from sqlalchemy import text as sa_text  # pylint: disable=import-outside-toplevel
 
     result = {}
+    blacklisted = _load_active_blacklist()
     
     # Total tickers
     r = pd.read_sql("SELECT COUNT(DISTINCT ticker) AS cnt FROM stock_info_data WHERE industry != 'Index'", engine)
     result['total_tickers'] = int(r['cnt'].iloc[0])
     
-    # Stale tickers (>7 days without new price data)
+    # Stale tickers (>7 days without new price data), excluding active blacklisted/delisted tickers
     stale_q = sa_text("""
         SELECT ticker, MAX(date) AS last_date,
                DATEDIFF(CURDATE(), MAX(date)) AS days_stale
@@ -257,7 +267,14 @@ def _run_data_quality_queries(engine) -> Dict:
         HAVING days_stale > 7
         ORDER BY days_stale DESC
     """)
-    result['stale_tickers'] = pd.read_sql(stale_q, engine)
+    stale_df = pd.read_sql(stale_q, engine)
+    if blacklisted and not stale_df.empty:
+        is_blacklisted = stale_df['ticker'].astype(str).str.upper().isin(blacklisted)
+        result['blacklisted_stale_count'] = int(is_blacklisted.sum())
+        stale_df = stale_df[~is_blacklisted].reset_index(drop=True)
+    else:
+        result['blacklisted_stale_count'] = 0
+    result['stale_tickers'] = stale_df
     
     # Table coverage (how many tickers have data in each table)
     tables = [
@@ -274,7 +291,7 @@ def _run_data_quality_queries(engine) -> Dict:
             coverage[table] = 0
     result['table_coverage'] = coverage
     
-    # Tickers with >50% NULL ratios
+    # Tickers with >50% NULL ratios (active tickers only)
     null_ratio_q = sa_text("""
         SELECT ticker,
                COUNT(*) AS total_rows,
@@ -287,7 +304,12 @@ def _run_data_quality_queries(engine) -> Dict:
         HAVING pct_null_pe > 50 OR pct_null_pb > 50 OR pct_null_pfcf > 50
         ORDER BY pct_null_pe DESC
     """)
-    result['null_ratio_tickers'] = pd.read_sql(null_ratio_q, engine)
+    null_ratio_df = pd.read_sql(null_ratio_q, engine)
+    if blacklisted and not null_ratio_df.empty:
+        null_ratio_df = null_ratio_df[
+            ~null_ratio_df['ticker'].astype(str).str.upper().isin(blacklisted)
+        ].reset_index(drop=True)
+    result['null_ratio_tickers'] = null_ratio_df
     
     # Extreme ratio values still in DB
     extreme_q = sa_text("""
@@ -297,7 +319,7 @@ def _run_data_quality_queries(engine) -> Dict:
     r = pd.read_sql(extreme_q, engine)
     result['extreme_ratio_rows'] = int(r['cnt'].iloc[0])
     
-    # Missing quarterly income data (have price data but no quarterly income)
+    # Missing quarterly income data (active tickers with price data but no quarterly income)
     missing_q = sa_text("""
         SELECT p.ticker
         FROM (SELECT DISTINCT ticker FROM stock_price_data) p
@@ -306,7 +328,10 @@ def _run_data_quality_queries(engine) -> Dict:
         LEFT JOIN stock_info_data si ON p.ticker = si.ticker
         WHERE q.ticker IS NULL AND si.industry != 'Index'
     """)
-    result['missing_quarterly'] = pd.read_sql(missing_q, engine)['ticker'].tolist()
+    missing_list = pd.read_sql(missing_q, engine)['ticker'].tolist()
+    if blacklisted:
+        missing_list = [t for t in missing_list if str(t).upper() not in blacklisted]
+    result['missing_quarterly'] = missing_list
     
     # Null financial_date_used
     fdu_q = sa_text("""

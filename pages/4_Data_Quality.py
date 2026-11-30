@@ -84,11 +84,18 @@ st.dataframe(coverage_df, use_container_width=True, hide_index=True)
 # ─── Stale Tickers ───────────────────────────────────────────────────
 st.markdown("---")
 st.subheader("⏰ Stale Tickers")
-st.caption("Tickers with no new price data for >7 days")
+st.caption("Active tickers with no new price data for >7 days (blacklisted symbols excluded)")
 
 stale_df = dq['stale_tickers']
+blacklisted_stale = dq.get('blacklisted_stale_count', 0)
 if stale_df.empty:
-    st.success("No stale tickers found.")
+    if blacklisted_stale:
+        st.success(
+            f"No stale active tickers found ({blacklisted_stale} blacklisted/delisted "
+            f"ticker(s) archived in DB excluded)."
+        )
+    else:
+        st.success("No stale tickers found.")
 else:
     stale_df = stale_df.copy()
     stale_df['last_date'] = pd.to_datetime(stale_df['last_date']).dt.date
@@ -101,6 +108,8 @@ else:
         use_container_width=True,
         hide_index=True
     )
+    if blacklisted_stale:
+        st.caption(f"Note: {blacklisted_stale} additional blacklisted/delisted ticker(s) excluded.")
     st.info(
         f"Run `python stock_orchestrator.py --retry-stale {7}` to re-fetch these tickers."
     )
