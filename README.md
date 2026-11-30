@@ -75,33 +75,34 @@ For host-local runs (`python stock_orchestrator.py` from your terminal), set
 
 4. Start the Docker environment:
     ```bash
-    docker compose --env-file dev.env up -d db app ml
+    docker compose --env-file dev.env up -d
     ```
 
     - The `db` container initializes MySQL from `database_backup.sql` when that file
       exists in the repository root.
     - If no backup file is present, the container falls back to `database_files/ddl.sql`.
+    - The `ml-scheduler` container runs an automatic **data refresh → train → predict**
+      cycle on boot (`SCHEDULER_RUN_ON_START=true`, `DATA_REFRESH_ENABLED=true`) and
+      every 6 hours (`SCHEDULER_INTERVAL_HOURS=6`). Use `up -d db app ml` instead if you
+      want to start without the background scheduler.
     - On Windows, ensure Docker Desktop uses the **WSL2 backend** and that GPU support
-      is enabled before starting the `ml` service.
+      is enabled before starting the `ml` / `ml-scheduler` services.
 
 ## Usage
 
 ### Docker-first Commands
 
 ```bash
-# Start the stack
-docker compose --env-file dev.env up -d db app ml
+# Start the full stack (db, Streamlit app, ml, and automated ml-scheduler)
+docker compose --env-file dev.env up -d
 
-# Fetch or update stock data
+# Watch automated data refresh -> train -> predict cycles
+docker compose logs -f ml-scheduler
+
+# Manual one-off runs (when running without ml-scheduler)
 docker compose exec app python stock_orchestrator.py --workers 2
-
-# Train GPU-backed ML models
 docker compose exec ml python model_trainer.py
-
-# Generate predictions
 docker compose exec ml python price_predictor.py
-
-# Build the portfolio
 docker compose exec app python portfolio_builder.py
 ```
 
@@ -393,8 +394,8 @@ before `--execute`).
 containers match the files:
 
 ```bash
-docker compose --env-file dev.env build app ml
-docker compose --env-file dev.env up -d db app ml
+docker compose --env-file dev.env build app ml ml-scheduler
+docker compose --env-file dev.env up -d
 ```
 
 ### After Changing Preprocessing, Features, Or The Target
