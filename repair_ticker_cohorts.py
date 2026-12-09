@@ -67,15 +67,26 @@ def derive_ticker_actions(cohort_names: Sequence[str]) -> List[str]:
     return actions
 
 
+def _load_active_blacklist() -> set[str]:
+    """Return uppercased active blacklisted ticker symbols, or an empty set if unavailable."""
+    try:
+        from blacklist_manager import BlacklistManager  # pylint: disable=import-outside-toplevel
+        return {str(ticker).upper() for ticker in BlacklistManager().get_blacklist(active_only=True)}
+    except Exception:  # pylint: disable=broad-exception-caught
+        return set()
+
+
 def build_repair_queue(
     plan: dict,
     cohorts: Optional[Sequence[str]] = None,
     tickers: Optional[Sequence[str]] = None,
     limit: Optional[int] = None,
     include_indices: bool = False,
+    include_blacklisted: bool = False,
 ) -> List[dict]:
     requested_cohorts = _normalize_requested_cohorts(cohorts)
     ticker_filter = {ticker.strip() for ticker in tickers} if tickers else None
+    blacklisted = set() if include_blacklisted else _load_active_blacklist()
 
     queue_by_ticker: Dict[str, dict] = {}
     plan_cohorts = plan.get("cohorts", {})
@@ -86,6 +97,8 @@ def build_repair_queue(
             if ticker_filter and ticker not in ticker_filter:
                 continue
             if not include_indices and ticker.startswith("^"):
+                continue
+            if blacklisted and str(ticker).upper() in blacklisted:
                 continue
 
             queue_item = queue_by_ticker.setdefault(
@@ -161,7 +174,7 @@ def _execute_action(orchestrator: StockDataOrchestrator, ticker: str, action: st
         return {
             "action": action,
             "success": bool(success),
-            "details": {"deleted_ratio_rows": deleted_rows},
+            "details": {"deleted_ratio_rows": int(deleted_rows)},
         }
 
     raise ValueError(f"Unsupported repair action: {action}")
@@ -279,12 +292,20 @@ def render_execution_summary(report: dict) -> str:
     return "\n".join(lines)
 
 
+def _json_default(value):
+    """Serialize NumPy/pandas scalar values cleanly for JSON output."""
+    if hasattr(value, "item"):
+        return value.item()
+    return str(value)
+
+
 def write_execution_outputs(report: dict, output_json: str | Path, output_text: str | Path) -> None:
+    """Write JSON and plain-text repair execution reports."""
     json_path = Path(output_json)
     text_path = Path(output_text)
 
     with json_path.open("w", encoding="utf-8") as handle:
-        json.dump(report, handle, indent=2)
+        json.dump(report, handle, indent=2, default=_json_default)
 
     with text_path.open("w", encoding="utf-8") as handle:
         handle.write(render_execution_summary(report))
@@ -304,6 +325,11 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     parser.add_argument("--tickers", nargs="+", help="Optional ticker filter")
     parser.add_argument("--limit", type=int, help="Optional limit on queued tickers")
     parser.add_argument("--include-indices", action="store_true", help="Allow index tickers in the queue")
+    parser.add_argument(
+        "--include-blacklisted",
+        action="store_true",
+        help="Allow active blacklisted/delisted tickers in the queue",
+    )
     parser.add_argument("--execute", action="store_true", help="Execute repairs instead of only producing a dry-run plan")
     parser.add_argument("--output-json", help="Optional JSON output path")
     parser.add_argument("--output-text", help="Optional text summary output path")
@@ -319,6 +345,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         tickers=args.tickers,
         limit=args.limit,
         include_indices=args.include_indices,
+        include_blacklisted=args.include_blacklisted,
     )
     results = execute_repair_queue(
         queue,

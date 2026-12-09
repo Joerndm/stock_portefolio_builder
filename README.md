@@ -236,7 +236,9 @@ python repair_ticker_cohorts.py --plan repair_cohorts.json --execute
 ```
 
 This writes `repair_execution_report.json` and `repair_execution_summary.txt` so each repair run leaves
-an auditable record of which ticker-scoped actions were planned or executed.
+an auditable record of which ticker-scoped actions were planned or executed. Active blacklisted/delisted
+tickers from `blacklisted_tickers.json` are skipped automatically by default (pass `--include-blacklisted`
+to include them).
 
 ## Project Structure
 
