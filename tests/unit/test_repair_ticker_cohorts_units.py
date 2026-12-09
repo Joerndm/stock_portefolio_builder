@@ -140,6 +140,56 @@ class TestRepairTickerCohorts(unittest.TestCase):
         self.assertIn("Mode: dry-run", summary)
         self.assertIn("AAPL: planned", summary)
 
+    @patch("repair_ticker_cohorts._load_active_blacklist", return_value={"MSFT", "GOOG"})
+    def test_build_repair_queue_excludes_active_blacklisted_tickers_by_default(self, _mock_bl):
+        queue = repair_ticker_cohorts.build_repair_queue(self.plan)
+
+        self.assertEqual([item["ticker"] for item in queue], ["AAPL", "NVDA"])
+
+    @patch("repair_ticker_cohorts._load_active_blacklist", return_value={"MSFT", "GOOG"})
+    def test_build_repair_queue_can_include_blacklisted_tickers_when_requested(self, _mock_bl):
+        queue = repair_ticker_cohorts.build_repair_queue(self.plan, include_blacklisted=True)
+
+        self.assertEqual([item["ticker"] for item in queue], ["AAPL", "GOOG", "MSFT", "NVDA"])
+
+    @patch("repair_ticker_cohorts.db_interactions.delete_stock_ratio_data_from_date")
+    def test_write_execution_outputs_handles_numpy_int64_scalars(self, mock_delete_ratio_data):
+        import numpy as np
+
+        fake_orchestrator = FakeOrchestrator()
+        mock_delete_ratio_data.return_value = np.int64(42)
+
+        queue = repair_ticker_cohorts.build_repair_queue(
+            self.plan, cohorts=["ratio_null_tickers"], tickers=["AAPL"]
+        )
+        results = repair_ticker_cohorts.execute_repair_queue(
+            queue,
+            execute=True,
+            orchestrator_factory=lambda: fake_orchestrator,
+        )
+        report = repair_ticker_cohorts.build_execution_report(
+            self.plan,
+            "repair_cohorts.json",
+            queue,
+            results,
+            execute=True,
+            requested_cohorts=["ratio_null_tickers"],
+            prefer_ttm=True,
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            json_path = os.path.join(temp_dir, "exec.json")
+            text_path = os.path.join(temp_dir, "exec.txt")
+            repair_ticker_cohorts.write_execution_outputs(report, json_path, text_path)
+
+            with open(json_path, "r", encoding="utf-8") as handle:
+                written = json.load(handle)
+
+        self.assertEqual(
+            written["results"][0]["action_results"][0]["details"]["deleted_ratio_rows"],
+            42,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
