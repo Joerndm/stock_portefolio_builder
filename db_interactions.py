@@ -2152,8 +2152,10 @@ def import_stock_dataset(stock_ticker=""):
 
 def _extract_future_forecast_rows(forecast_df, prediction_date=None, prediction_days=None):
     """Return only the future forecast rows from a full history+forecast DataFrame."""
-    if prediction_days is not None and prediction_days > 0 and len(forecast_df) > prediction_days:
-        return forecast_df.tail(prediction_days).reset_index(drop=True)
+    if prediction_days is not None and prediction_days > 0:
+        if len(forecast_df) > prediction_days:
+            return forecast_df.tail(prediction_days).reset_index(drop=True)
+        return forecast_df.reset_index(drop=True)
 
     for marker_col in ("prediction_std", "std"):
         if marker_col in forecast_df.columns:
