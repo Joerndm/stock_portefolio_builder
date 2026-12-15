@@ -316,14 +316,16 @@ def predict_single_stock(
         prediction_date = datetime.date.today()
 
         try:
+            future_forecast_df = forecast_df.tail(amount_of_days).reset_index(drop=True)
             db_interactions.export_stock_prediction_extended(
                 ticker=stock_symbol,
                 prediction_date=prediction_date,
-                forecast_df=forecast_df,
+                forecast_df=future_forecast_df,
                 current_price=current_price,
                 model_type="ensemble",
                 mc_dropout_used=pred_cfg.use_mc_dropout,
                 mc_iterations=pred_cfg.mc_iterations,
+                prediction_days=amount_of_days,
             )
             # Export per-model predictions if available
             model_price_cols = {
@@ -332,8 +334,8 @@ def predict_single_stock(
                 'seq': 'price_seq'
             }
             for model_name, col_name in model_price_cols.items():
-                if col_name in forecast_df.columns and forecast_df[col_name].notna().any():
-                    model_forecast = forecast_df.copy()
+                if col_name in future_forecast_df.columns and future_forecast_df[col_name].notna().any():
+                    model_forecast = future_forecast_df.copy()
                     model_forecast['close_Price'] = model_forecast[col_name].combine_first(
                         model_forecast['close_Price']
                     )
@@ -345,7 +347,8 @@ def predict_single_stock(
                             current_price=current_price,
                             model_type=model_name,
                             mc_dropout_used=False,
-                            mc_iterations=0
+                            mc_iterations=0,
+                            prediction_days=amount_of_days,
                         )
                     except DB_EXPORT_RECOVERY_EXCEPTIONS:
                         pass  # Non-critical, skip silently

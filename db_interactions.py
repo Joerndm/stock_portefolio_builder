@@ -2150,6 +2150,26 @@ def import_stock_dataset(stock_ticker=""):
 # PREDICTION AND MONTE CARLO EXPORT FUNCTIONS
 # ============================================================================
 
+def _extract_future_forecast_rows(forecast_df, prediction_date=None, prediction_days=None):
+    """Return only the future forecast rows from a full history+forecast DataFrame."""
+    if prediction_days is not None and prediction_days > 0 and len(forecast_df) > prediction_days:
+        return forecast_df.tail(prediction_days).reset_index(drop=True)
+
+    for marker_col in ("prediction_std", "std"):
+        if marker_col in forecast_df.columns:
+            non_null = forecast_df[marker_col].notna()
+            if non_null.any() and not non_null.all():
+                return forecast_df.loc[non_null].reset_index(drop=True)
+
+    if "date" in forecast_df.columns and prediction_date is not None:
+        parsed_dates = pd.to_datetime(forecast_df["date"], errors="coerce").dt.date
+        future_mask = parsed_dates > prediction_date
+        if future_mask.any() and not future_mask.all():
+            return forecast_df.loc[future_mask].reset_index(drop=True)
+
+    return forecast_df.reset_index(drop=True)
+
+
 def export_stock_prediction_extended(
     ticker,
     prediction_date,
@@ -2158,7 +2178,8 @@ def export_stock_prediction_extended(
     model_type="ensemble",
     model_version=None,
     mc_dropout_used=True,
-    mc_iterations=30
+    mc_iterations=30,
+    prediction_days=None,
 ):
     """
     Export extended stock prediction results to the database.
@@ -2175,6 +2196,8 @@ def export_stock_prediction_extended(
         model_version (str, optional): Model version identifier
         mc_dropout_used (bool): Whether Monte Carlo Dropout was used
         mc_iterations (int): Number of MC iterations if used
+        prediction_days (int, optional): Number of trailing future forecast rows
+            when forecast_df includes historical rows before the forecast horizon.
     
     Returns:
         int: Number of rows inserted
@@ -2212,14 +2235,21 @@ def export_stock_prediction_extended(
         
         if price_col is None:
             raise ValueError("Forecast DataFrame must contain a price column")
+
+        future_df = _extract_future_forecast_rows(
+            forecast_df,
+            prediction_date=prediction_date,
+            prediction_days=prediction_days,
+        )
         
-        # Prediction horizons to store (in trading days)
+        # Prediction horizons to store (in trading days, 1-indexed into future rows)
         horizons = [30, 60, 90, 252]  # ~1 month, 2 months, 3 months, 1 year
         
         records = []
         for horizon in horizons:
-            if horizon < len(forecast_df):
-                raw_price = forecast_df[price_col].iloc[horizon]
+            if horizon <= len(future_df):
+                idx = horizon - 1
+                raw_price = future_df[price_col].iloc[idx]
                 if raw_price is None or (isinstance(raw_price, float) and pd.isna(raw_price)):
                     continue  # Skip horizons with missing predictions
                 predicted_price = float(raw_price)
@@ -2230,8 +2260,14 @@ def export_stock_prediction_extended(
                 else:
                     predicted_return = None
                 
-                # Calculate target date
-                target_date = prediction_date + datetime.timedelta(days=int(horizon * 365 / 252))
+                # Derive target date from forecast row when available
+                target_date = None
+                if 'date' in future_df.columns and pd.notna(future_df['date'].iloc[idx]):
+                    parsed_target = pd.to_datetime(future_df['date'].iloc[idx], errors='coerce')
+                    if pd.notna(parsed_target):
+                        target_date = parsed_target.date()
+                if target_date is None:
+                    target_date = prediction_date + datetime.timedelta(days=int(horizon * 365 / 252))
                 
                 # Get confidence intervals if available
                 conf_lower_5 = None
@@ -2241,20 +2277,23 @@ def export_stock_prediction_extended(
                 pred_std = None
                 
                 # Check for uncertainty columns (guard against None/NaN)
-                if 'lower_95' in forecast_df.columns and forecast_df['lower_95'].iloc[horizon] is not None:
-                    val = forecast_df['lower_95'].iloc[horizon]
+                if 'lower_95' in future_df.columns and future_df['lower_95'].iloc[idx] is not None:
+                    val = future_df['lower_95'].iloc[idx]
                     conf_lower_5 = float(val) if not pd.isna(val) else None
-                if 'lower_68' in forecast_df.columns and forecast_df['lower_68'].iloc[horizon] is not None:
-                    val = forecast_df['lower_68'].iloc[horizon]
+                if 'lower_68' in future_df.columns and future_df['lower_68'].iloc[idx] is not None:
+                    val = future_df['lower_68'].iloc[idx]
                     conf_lower_16 = float(val) if not pd.isna(val) else None
-                if 'upper_68' in forecast_df.columns and forecast_df['upper_68'].iloc[horizon] is not None:
-                    val = forecast_df['upper_68'].iloc[horizon]
+                if 'upper_68' in future_df.columns and future_df['upper_68'].iloc[idx] is not None:
+                    val = future_df['upper_68'].iloc[idx]
                     conf_upper_84 = float(val) if not pd.isna(val) else None
-                if 'upper_95' in forecast_df.columns and forecast_df['upper_95'].iloc[horizon] is not None:
-                    val = forecast_df['upper_95'].iloc[horizon]
+                if 'upper_95' in future_df.columns and future_df['upper_95'].iloc[idx] is not None:
+                    val = future_df['upper_95'].iloc[idx]
                     conf_upper_95 = float(val) if not pd.isna(val) else None
-                if 'std' in forecast_df.columns and forecast_df['std'].iloc[horizon] is not None:
-                    val = forecast_df['std'].iloc[horizon]
+                std_col = 'std' if 'std' in future_df.columns else (
+                    'prediction_std' if 'prediction_std' in future_df.columns else None
+                )
+                if std_col is not None and future_df[std_col].iloc[idx] is not None:
+                    val = future_df[std_col].iloc[idx]
                     pred_std = float(val) if not pd.isna(val) else None
                 
                 records.append({

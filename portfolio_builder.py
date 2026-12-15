@@ -381,6 +381,15 @@ def collect_historical_prices(
     return price_df
 
 
+def _compute_max_weight(num_stocks: int) -> float:
+    """Return a feasible per-stock weight cap that preserves optimization freedom."""
+    if num_stocks <= 1:
+        return 1.0
+    base_cap = min(0.25, 1.0 / max(num_stocks * 0.5, 1.0))
+    min_feasible = min(1.0, 1.5 / num_stocks) if num_stocks <= 4 else (1.0 / num_stocks)
+    return max(base_cap, min_feasible, 0.05)
+
+
 def run_portfolio_construction(
     investor_profile: InvestorProfile = None,
     max_prediction_age_days: int = 7,
@@ -515,8 +524,7 @@ def run_portfolio_construction(
         risk_free_rate = DEFAULT_RISK_FREE_RATE
         volatility_cap = investor_profile.get_volatility_cap()
 
-        max_weight = min(0.25, 1.0 / max(len(historical_prices.columns) * 0.5, 1))
-        max_weight = max(max_weight, 0.05)
+        max_weight = _compute_max_weight(len(historical_prices.columns))
 
         ef_result = efficient_frontier.optimize_portfolio(
             price_df=historical_prices,
