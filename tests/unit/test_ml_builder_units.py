@@ -1146,6 +1146,112 @@ class TestUtf8StreamConfiguration(MLBuilderDependencyTestCase):
         capture_stream.buffer.close.assert_not_called()
 
 
+class TestTunerObjectiveAndEnsembleGating(MLBuilderDependencyTestCase):
+    """Regression tests for MSE minimization direction and negative-R2 ensemble gating."""
+
+    def test_mse_minimization_scorer_ranks_lower_error_lower(self):
+        from sklearn.dummy import DummyRegressor
+
+        scorer = ml_builder._make_mse_minimization_scorer()
+        x_val = np.zeros((10, 2))
+        y_val = np.ones(10)
+
+        good_model = DummyRegressor(strategy="constant", constant=0.95).fit(x_val, y_val)
+        bad_model = DummyRegressor(strategy="constant", constant=0.0).fit(x_val, y_val)
+
+        good_score = scorer(good_model, x_val, y_val)
+        bad_score = scorer(bad_model, x_val, y_val)
+
+        self.assertGreater(good_score, 0.0)
+        self.assertLess(good_score, bad_score)
+
+    def test_sklearn_tuner_with_mse_scorer_selects_lower_mse_alpha(self):
+        import tempfile
+        import keras_tuner as kt
+        from keras_tuner.tuners import SklearnTuner
+        from sklearn.linear_model import Ridge
+        from sklearn.model_selection import PredefinedSplit
+
+        rng = np.random.RandomState(42)
+        # Collinear noisy features where alpha=1e-3 overfits badly and alpha=1000 generalizes cleanly
+        x_train = rng.randn(40, 25)
+        y_train = rng.randn(40) * 0.02
+        x_val = rng.randn(40, 25) * 2.5
+        y_val = rng.randn(40) * 0.02
+
+        x_comb = np.vstack([x_train, x_val])
+        y_comb = np.concatenate([y_train, y_val])
+        ps = PredefinedSplit(test_fold=np.concatenate([np.full(len(x_train), -1), np.zeros(len(x_val))]))
+
+        def build_two_alpha_ridge(hp):
+            alpha = hp.Choice("alpha", [1e-3, 1e3])
+            return Ridge(alpha=alpha, random_state=42)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tuner = SklearnTuner(
+                oracle=kt.oracles.GridSearchOracle(
+                    objective=kt.Objective("score", "min"),
+                    max_trials=2,
+                ),
+                hypermodel=build_two_alpha_ridge,
+                scoring=ml_builder._make_mse_minimization_scorer(),
+                cv=ps,
+                directory=tmp_dir,
+                project_name="ridge_dir_check",
+                overwrite=True,
+            )
+            tuner.search(x_comb, y_comb)
+            best_hp = tuner.get_best_hyperparameters(num_trials=1)[0]
+
+        self.assertEqual(best_hp.get("alpha"), 1e3)
+
+    def test_compute_validated_ensemble_weights_gates_severely_negative_r2_models(self):
+        baseline_var = 0.0003
+        val_mses = {
+            "seq": None,
+            "rf": 0.00031,      # R2 = -0.033 (passes)
+            "xgb": 0.00029,     # R2 = +0.033 (passes)
+            "ridge": 0.00060,   # R2 = -1.000 (gated)
+            "svr": 0.00050,     # R2 = -0.667 (gated)
+        }
+
+        weights, gated, zeroed = ml_builder.compute_validated_ensemble_weights(
+            val_mses,
+            baseline_mse=baseline_var,
+            min_weight=0.005,
+            max_negative_r2=-0.25,
+        )
+
+        self.assertEqual(set(gated), {"ridge", "svr"})
+        self.assertEqual(zeroed, [])
+        self.assertEqual(weights["seq"], 0.0)
+        self.assertEqual(weights["ridge"], 0.0)
+        self.assertEqual(weights["svr"], 0.0)
+        self.assertGreater(weights["xgb"], weights["rf"])
+        self.assertAlmostEqual(sum(weights.values()), 1.0, places=9)
+
+    def test_compute_validated_ensemble_weights_falls_back_when_all_models_fail_gate(self):
+        baseline_var = 0.0001
+        val_mses = {
+            "seq": None,
+            "rf": 0.00020,      # R2 = -1.0
+            "xgb": 0.00015,     # R2 = -0.5
+            "ridge": 0.00050,   # R2 = -4.0
+            "svr": 0.00040,     # R2 = -3.0
+        }
+
+        weights, gated, _zeroed = ml_builder.compute_validated_ensemble_weights(
+            val_mses,
+            baseline_mse=baseline_var,
+            min_weight=0.005,
+            max_negative_r2=-0.25,
+        )
+
+        self.assertEqual(gated, [])
+        self.assertAlmostEqual(sum(weights.values()), 1.0, places=9)
+        self.assertGreater(weights["xgb"], weights["ridge"])
+
+
 def run_unit_tests():
     """Run all unit tests and return results"""
     loader = unittest.TestLoader()
@@ -1172,6 +1278,7 @@ def run_unit_tests():
     suite.addTests(loader.loadTestsFromTestCase(TestSvrFitHelpers))
     suite.addTests(loader.loadTestsFromTestCase(TestHistoricalPredictionState))
     suite.addTests(loader.loadTestsFromTestCase(TestUtf8StreamConfiguration))
+    suite.addTests(loader.loadTestsFromTestCase(TestTunerObjectiveAndEnsembleGating))
     
     runner = unittest.TextTestRunner(verbosity=2)
     result = runner.run(suite)

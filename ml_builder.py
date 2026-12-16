@@ -376,6 +376,77 @@ def _alignment_start_from_sequence_predictions(target_values, sequence_predictio
         )
     return alignment_start
 
+def _make_mse_minimization_scorer():
+    """Return a positive-MSE scorer for Keras Tuner SklearnTuner with Objective('score', 'min').
+
+    Note: sklearn's greater_is_better=False negates MSE (-MSE), which combined with
+    kt.Objective('score', 'min') would minimize -MSE (maximizing validation error).
+    """
+    return make_scorer(mean_squared_error, greater_is_better=True)
+
+
+def compute_validated_ensemble_weights(
+    val_mses,
+    baseline_mse,
+    min_weight=0.005,
+    max_negative_r2=-0.25,
+):
+    """Compute normalized inverse-MSE ensemble weights, gating severely negative-R2 models.
+
+    Args:
+        val_mses: Mapping of model key (e.g. 'seq', 'rf', 'xgb', 'ridge', 'svr') to
+            validation MSE, or None for disabled models.
+        baseline_mse: Validation target variance Var(y_val) used to compute R2 = 1 - mse / var.
+        min_weight: Minimum weight threshold below which models are zeroed out.
+        max_negative_r2: Models with validation R2 below this threshold are gated to 0.0
+            unless all active models fail the threshold.
+
+    Returns:
+        Tuple of (weights_dict, gated_models_list, zeroed_models_list).
+    """
+    active = {
+        name: float(mse)
+        for name, mse in val_mses.items()
+        if mse is not None and np.isfinite(mse) and float(mse) > 0.0
+    }
+    weights = {name: 0.0 for name in val_mses}
+    if not active:
+        return weights, [], []
+
+    gated_models = []
+    eligible = dict(active)
+    if baseline_mse is not None and np.isfinite(baseline_mse) and float(baseline_mse) > 0.0:
+        r2_by_model = {
+            name: 1.0 - (mse / float(baseline_mse))
+            for name, mse in active.items()
+        }
+        passing = {
+            name: mse
+            for name, mse in active.items()
+            if r2_by_model[name] >= max_negative_r2
+        }
+        if passing:
+            gated_models = [name for name in active if name not in passing]
+            eligible = passing
+
+    inv_mse_sum = sum(1.0 / mse for mse in eligible.values())
+    for name, mse in eligible.items():
+        weights[name] = (1.0 / mse) / inv_mse_sum
+
+    zeroed_models = []
+    for name, w in list(weights.items()):
+        if 0.0 < w < min_weight:
+            weights[name] = 0.0
+            zeroed_models.append(name)
+
+    remaining_sum = sum(weights.values())
+    if remaining_sum > 0.0:
+        for name in weights:
+            weights[name] /= remaining_sum
+
+    return weights, gated_models, zeroed_models
+
+
 def build_random_forest_model(hp, constrain_for_overfitting=False):
     """
     Builds a RandomForestRegressor with expanded tunable hyperparameters.
@@ -519,7 +590,7 @@ def tune_random_forest_model(stock_symbol, x_training_dataset_df, y_training_dat
         )
 
     # Define the MSE scorer
-    mse_scorer = make_scorer(mean_squared_error, greater_is_better=False)
+    mse_scorer = _make_mse_minimization_scorer()
 
     # Setup directory structure - use temp directory to avoid OneDrive locking issues
     temp_dir = os.path.join(tempfile.gettempdir(), "rf_tuning_dir")
@@ -808,7 +879,7 @@ def tune_xgboost_model(stock_symbol, x_training_dataset_df, y_training_dataset_d
         )
 
     # Define the MSE scorer
-    mse_scorer = make_scorer(mean_squared_error, greater_is_better=False)
+    mse_scorer = _make_mse_minimization_scorer()
 
     # Setup directory structure - use temp directory to avoid OneDrive locking issues
     temp_dir = os.path.join(tempfile.gettempdir(), "xgb_tuning_dir")
@@ -987,7 +1058,7 @@ def build_ridge_model(hp, constrain_for_overfitting=False):
     - hp: Keras Tuner hyperparameters object
     - constrain_for_overfitting: If True, prefer stronger regularization
     """
-    alpha = hp.Float('alpha', 1e-3, 1e3, sampling='log', default=1.0)
+    alpha = hp.Float('alpha', 1e-3, 1e4, sampling='log', default=10.0)
     solver = hp.Choice('solver', ['auto', 'svd', 'cholesky', 'lsqr', 'sag'], default='auto')
 
     if constrain_for_overfitting:
@@ -1066,7 +1137,7 @@ def tune_ridge_model(stock_symbol, x_training_dataset_df, y_training_dataset_df,
             missing_model_types=['ridge'],
         )
 
-    mse_scorer = make_scorer(mean_squared_error, greater_is_better=False)
+    mse_scorer = _make_mse_minimization_scorer()
 
     temp_dir = os.path.join(tempfile.gettempdir(), "ridge_tuning_dir")
     project_name_val = f"Ridge_tuning_{stock_symbol}"
@@ -1264,7 +1335,7 @@ def tune_svr_model(stock_symbol, x_training_dataset_df, y_training_dataset_df,
             missing_model_types=['svr'],
         )
 
-    mse_scorer = make_scorer(mean_squared_error, greater_is_better=False)
+    mse_scorer = _make_mse_minimization_scorer()
 
     temp_dir = os.path.join(tempfile.gettempdir(), "svr_tuning_dir")
     project_name_val = f"SVR_tuning_{stock_symbol}"
@@ -1396,7 +1467,7 @@ def tune_svm_model(stock_symbol, training_dataset_df, max_trials=20):
     x_train = training_dataset_df.drop(["prediction"], axis=1).values
     y_train = training_dataset_df["prediction"].values
 
-    mse_scorer = make_scorer(mean_squared_error, greater_is_better=False)
+    mse_scorer = _make_mse_minimization_scorer()
 
     tuner = Sklearn(
         oracle=kt.oracles.BayesianOptimizationOracle(
@@ -3168,7 +3239,7 @@ def are_hyperparameters_identical(hp1, hp2, tolerance=0.01):
     
     return True
 
-def train_and_validate_models(stock_symbol, x_train, x_val, x_test, y_train_scaled, y_val_scaled, y_test_scaled, y_train_unscaled, y_val_unscaled, y_test_unscaled, time_steps, scaler_y=None, max_retrains=10, overfitting_threshold=0.15, lstm_trials=25, lstm_executions=1, lstm_epochs=50, rf_trials=50, xgb_trials=30, rf_retrain_increment=25, xgb_retrain_increment=10, lstm_retrain_trials_increment=10, lstm_retrain_executions_increment=2, use_multi_metric_detection=True, use_tcn=True, use_sequence_model=True, tcn_trials=30, tcn_epochs=100, tcn_retrain_increment=10, cache_max_age_days=30, cache_only=False):
+def train_and_validate_models(stock_symbol, x_train, x_val, x_test, y_train_scaled, y_val_scaled, y_test_scaled, y_train_unscaled, y_val_unscaled, y_test_unscaled, time_steps, scaler_y=None, max_retrains=10, overfitting_threshold=0.15, lstm_trials=25, lstm_executions=1, lstm_epochs=50, rf_trials=50, xgb_trials=30, rf_retrain_increment=25, xgb_retrain_increment=10, lstm_retrain_trials_increment=10, lstm_retrain_executions_increment=2, use_multi_metric_detection=True, use_tcn=True, use_sequence_model=True, tcn_trials=30, tcn_epochs=100, tcn_retrain_increment=10, cache_max_age_days=30, cache_only=False, ridge_trials=50, svr_trials=40):
     """
     Train and validate models with automatic retraining if overfitting is detected.
     Includes LSTM/TCN, Random Forest, XGBoost, and ensemble predictions.
@@ -3673,7 +3744,7 @@ def train_and_validate_models(stock_symbol, x_train, x_val, x_test, y_train_scal
     ridge_model = tune_ridge_model(
         stock_symbol, x_train_df, y_train_unscaled_series,
         x_val_df, y_val_unscaled_series,
-        max_trials=50,
+        max_trials=ridge_trials,
         constrain_for_overfitting=False,
         use_cached_hp=True, cache_max_age_days=cache_max_age_days,
         cleanup_after_tuning=True,
@@ -3698,7 +3769,7 @@ def train_and_validate_models(stock_symbol, x_train, x_val, x_test, y_train_scal
     svr_model = tune_svr_model(
         stock_symbol, x_train_df, y_train_unscaled_series,
         x_val_df, y_val_unscaled_series,
-        max_trials=40,
+        max_trials=svr_trials,
         constrain_for_overfitting=False,
         use_cached_hp=True, cache_max_age_days=cache_max_age_days,
         cleanup_after_tuning=True,
@@ -3804,14 +3875,12 @@ def train_and_validate_models(stock_symbol, x_train, x_val, x_test, y_train_scal
         print(f"   - Ridge:                {ridge_val_mse:.8f}")
         print(f"   - SVR:                  {svr_val_mse:.8f}")
 
-        inv_mse_sum = ((1/seq_val_mse) + (1/rf_val_mse) + (1/xgb_val_mse) +
-                       (1/ridge_val_mse) + (1/svr_val_mse))
-        weights = {
-            'seq': (1/seq_val_mse) / inv_mse_sum,
-            'rf': (1/rf_val_mse) / inv_mse_sum,
-            'xgb': (1/xgb_val_mse) / inv_mse_sum,
-            'ridge': (1/ridge_val_mse) / inv_mse_sum,
-            'svr': (1/svr_val_mse) / inv_mse_sum
+        val_mses = {
+            'seq': seq_val_mse,
+            'rf': rf_val_mse,
+            'xgb': xgb_val_mse,
+            'ridge': ridge_val_mse,
+            'svr': svr_val_mse,
         }
     else:
         # No sequence model — use full predictions (no alignment trimming needed)
@@ -3844,27 +3913,26 @@ def train_and_validate_models(stock_symbol, x_train, x_val, x_test, y_train_scal
         print(f"   - Ridge:         {ridge_val_mse:.8f}")
         print(f"   - SVR:           {svr_val_mse:.8f}")
 
-        inv_mse_sum = (1/rf_val_mse) + (1/xgb_val_mse) + (1/ridge_val_mse) + (1/svr_val_mse)
-        weights = {
-            'seq': 0.0,
-            'rf': (1/rf_val_mse) / inv_mse_sum,
-            'xgb': (1/xgb_val_mse) / inv_mse_sum,
-            'ridge': (1/ridge_val_mse) / inv_mse_sum,
-            'svr': (1/svr_val_mse) / inv_mse_sum
+        val_mses = {
+            'seq': None,
+            'rf': rf_val_mse,
+            'xgb': xgb_val_mse,
+            'ridge': ridge_val_mse,
+            'svr': svr_val_mse,
         }
 
-    # CRITICAL: Zero out negligible weights to prevent extreme-output models from contaminating ensemble.
+    # CRITICAL: Gate severely negative-R2 models and zero out negligible weights
+    # to prevent miscalibrated/extreme-output models from contaminating the ensemble.
     MIN_ENSEMBLE_WEIGHT = 0.005
-    zeroed_models = []
-    for name, w in weights.items():
-        if w < MIN_ENSEMBLE_WEIGHT:
-            weights[name] = 0.0
-            zeroed_models.append(name)
+    baseline_val_mse = float(np.var(y_val_aligned))
+    weights, gated_models, zeroed_models = compute_validated_ensemble_weights(
+        val_mses,
+        baseline_mse=baseline_val_mse,
+        min_weight=MIN_ENSEMBLE_WEIGHT,
+    )
+    if gated_models:
+        print(f"\n[ENSEMBLE] Gated poor validation models (val R2 < -0.25): {gated_models}")
     if zeroed_models:
-        remaining_sum = sum(weights.values())
-        if remaining_sum > 0:
-            for name in weights:
-                weights[name] /= remaining_sum
         print(f"\n[ENSEMBLE] Zeroed out negligible weights: {zeroed_models}")
     seq_weight = weights['seq']
     rf_weight = weights['rf']
