@@ -241,6 +241,8 @@ def train_single_stock(
             rf_retrain_increment=ml_cfg.rf_retrain_increment,
             xgb_trials=ml_cfg.xgb_trials,
             xgb_retrain_increment=ml_cfg.xgb_retrain_increment,
+            ridge_trials=ml_cfg.ridge_trials,
+            svr_trials=ml_cfg.svr_trials,
             use_multi_metric_detection=ml_cfg.use_multi_metric_detection,
             use_tcn=use_tcn,
             use_sequence_model=use_sequence_model,
