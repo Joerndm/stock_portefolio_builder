@@ -175,6 +175,26 @@ def _normalize_downloaded_history(history_df) -> pd.DataFrame:
     return normalized.reset_index(drop=True)
 
 
+def _period_to_days(period: str) -> int | None:
+    """Convert a yfinance period string like '2y' or '6y' to calendar days."""
+    if not isinstance(period, str) or len(period) < 2:
+        return None
+    suffix = period[-1].lower()
+    try:
+        amount = int(period[:-1])
+    except ValueError:
+        return None
+    if amount <= 0:
+        return None
+    if suffix == "y":
+        return amount * 365
+    if suffix == "m":
+        return amount * 30
+    if suffix == "d":
+        return amount
+    return None
+
+
 def build_prediction_history_cache(
     ticker: str,
     stock_mod_df: pd.DataFrame,
@@ -192,13 +212,21 @@ def build_prediction_history_cache(
     if base_history.empty:
         return {period: pd.DataFrame(columns=["date", "close_Price"]) for period in periods}
 
+    base_history = base_history.drop_duplicates(subset=["date"], keep="last")
+    base_history = base_history.sort_values("date").reset_index(drop=True)
     start_date = base_history["date"].iloc[0]
+    history_span_days = int((base_history["date"].iloc[-1] - start_date).days)
     history_cache: dict[str, pd.DataFrame] = {}
     for period in periods:
+        required_days = _period_to_days(period)
+        if required_days is not None and history_span_days >= required_days:
+            history_cache[period] = base_history.copy()
+            continue
+
         try:
             downloaded = history_fetcher(ticker, period=period, progress=False, auto_adjust=False)
             history_df = _normalize_downloaded_history(downloaded)
-        except (ValueError, KeyError, ConnectionError, TimeoutError):
+        except (ValueError, KeyError, ConnectionError, TimeoutError, OSError, RuntimeError):
             history_df = pd.DataFrame(columns=["date", "close_Price"])
 
         if not history_df.empty:

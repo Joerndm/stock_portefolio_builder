@@ -352,6 +352,63 @@ class TestTrainerPredictorSharedPreprocessing(unittest.TestCase):
         mock_export_predictions.assert_called_once()
         mock_export_mc.assert_called_once()
 
+    @patch("price_predictor.db_interactions.export_monte_carlo_results")
+    @patch("price_predictor.db_interactions.export_stock_prediction_extended")
+    @patch("price_predictor.monte_carlo_sim.monte_carlo_analysis", return_value=(pd.DataFrame({"x": [1]}), pd.DataFrame({"y": [2]})))
+    @patch("price_predictor.ml_builder.plot_graph")
+    @patch("price_predictor.ml_builder.calculate_predicted_profit")
+    @patch("price_predictor.save_prediction_graph")
+    @patch("price_predictor.ml_builder.analyze_prediction_performance")
+    @patch("price_predictor.ml_builder.predict_future_price_changes")
+    @patch("price_predictor.ml_builder.train_and_validate_models", return_value=({"rf": Mock()}, {}, {}))
+    @patch("price_predictor.prepare_modeling_data")
+    @patch("price_predictor.db_interactions.import_stock_dataset")
+    @patch("price_predictor.require_prediction_cache")
+    def test_predict_single_stock_exports_only_future_horizon_slice_and_per_model_prices(
+        self,
+        mock_require_cache,
+        mock_import_dataset,
+        mock_prepare,
+        _mock_train_models,
+        mock_predict,
+        _mock_analyze,
+        _mock_save_graph,
+        _mock_profit,
+        _mock_plot,
+        _mock_mc,
+        mock_export_predictions,
+        _mock_export_mc,
+    ):
+        mock_require_cache.return_value = PredictionCacheState(
+            ticker="AAPL",
+            required_model_types=["rf", "xgb", "ridge", "svr"],
+            available_model_types=["rf", "xgb", "ridge", "svr"],
+            missing_model_types=[],
+            max_age_days=30,
+        )
+        mock_import_dataset.return_value = self.raw_df.copy()
+        mock_prepare.return_value = self.prepared
+
+        hist_rows = 120
+        future_rows = 90
+        mock_predict.return_value = pd.DataFrame({
+            "close_Price": [10.0] * hist_rows + [200.0 + i for i in range(future_rows)],
+            "price_rf": [None] * hist_rows + [210.0 + i for i in range(future_rows)],
+        })
+
+        result = price_predictor.predict_single_stock("AAPL", investment_years=3, time_steps=30)
+
+        self.assertTrue(result["success"])
+        self.assertEqual(mock_export_predictions.call_count, 2)
+        ensemble_kwargs = mock_export_predictions.call_args_list[0].kwargs
+        rf_kwargs = mock_export_predictions.call_args_list[1].kwargs
+        self.assertEqual(ensemble_kwargs["model_type"], "ensemble")
+        self.assertEqual(ensemble_kwargs["prediction_days"], 90)
+        self.assertEqual(len(ensemble_kwargs["forecast_df"]), 90)
+        self.assertEqual(ensemble_kwargs["forecast_df"]["close_Price"].iloc[0], 200.0)
+        self.assertEqual(rf_kwargs["model_type"], "rf")
+        self.assertEqual(rf_kwargs["prediction_days"], 90)
+        self.assertEqual(rf_kwargs["forecast_df"]["close_Price"].iloc[0], 210.0)
 
 
 if __name__ == "__main__":

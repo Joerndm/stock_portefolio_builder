@@ -939,6 +939,26 @@ class TestPredictionHistoryCache(unittest.TestCase):
         self.assertEqual(history_cache, {})
         fetcher.assert_not_called()
 
+    def test_build_prediction_history_cache_skips_fetch_when_db_history_covers_periods(self):
+        fetcher = Mock(name='fetcher')
+        long_history_df = pd.DataFrame(
+            {
+                'date': pd.date_range('2018-01-01', '2026-01-01', freq='B'),
+                'close_Price': np.linspace(50.0, 150.0, len(pd.date_range('2018-01-01', '2026-01-01', freq='B'))),
+            }
+        )
+
+        history_cache = build_prediction_history_cache(
+            'AAPL',
+            long_history_df,
+            ['1M', '1Y', '5Y'],
+            history_fetcher=fetcher,
+        )
+
+        fetcher.assert_not_called()
+        self.assertEqual(set(history_cache.keys()), {'1y', '2y', '6y'})
+        self.assertEqual(len(history_cache['6y']), len(long_history_df))
+
 
 class TestPredictionStabilization(unittest.TestCase):
     def setUp(self):

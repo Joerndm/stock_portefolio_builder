@@ -4283,11 +4283,14 @@ def predict_future_price_changes(ticker, scaler_x, scaler_y, model, selected_fea
 
         # --- Future predictions loop ---
         
+        def _fetch_ticker_history(symbol, period="1y", progress=False, auto_adjust=False):  # pylint: disable=unused-argument
+            return yf.Ticker(symbol).history(period=period, auto_adjust=auto_adjust)
+
         history_cache = build_prediction_history_cache(
             ticker,
             stock_mod_df,
             selected_features_list,
-            history_fetcher=yf.download,
+            history_fetcher=_fetch_ticker_history,
         )
         max_daily_return = pred_cfg.max_daily_return
 
@@ -5007,14 +5010,36 @@ def predict_future_price_changes(ticker, scaler_x, scaler_y, model, selected_fea
             recent_prediction_values.append(forecast_price_change)
 
             # Store uncertainty data for this prediction day
+            day_std = float(ensemble_std if 'ensemble_std' in dir() else forecast_seq_std)
+            active_spread = float(std_dev) if 'std_dev' in dir() and np.isfinite(std_dev) else 0.0
+            effective_day_sigma = max(day_std if np.isfinite(day_std) else 0.0, active_spread)
+            horizon_sigma = min(effective_day_sigma * np.sqrt(run + 1), 1.5)
+            has_seq_ci = (
+                sequence_model is not None
+                and forecast_seq_ci_low != forecast_seq
+                and forecast_seq_ci_high != forecast_seq
+            )
+            if has_seq_ci:
+                ci_lower_95 = new_price * (1 + forecast_seq_ci_low)
+                ci_upper_95 = new_price * (1 + forecast_seq_ci_high)
+                ci_lower_68 = new_price * (1 + np.percentile([forecast_seq, forecast_rf] + ([forecast_xgb] if xgb_model is not None else []), 16) - forecast_price_change) if use_mc_dropout else max(float(new_price * np.exp(-horizon_sigma)), 0.01)
+                ci_upper_68 = new_price * (1 + np.percentile([forecast_seq, forecast_rf] + ([forecast_xgb] if xgb_model is not None else []), 84) - forecast_price_change) if use_mc_dropout else float(new_price * np.exp(horizon_sigma))
+            elif effective_day_sigma > 0:
+                ci_lower_95 = max(float(new_price * np.exp(-1.96 * horizon_sigma)), 0.01)
+                ci_lower_68 = max(float(new_price * np.exp(-1.0 * horizon_sigma)), 0.01)
+                ci_upper_68 = float(new_price * np.exp(1.0 * horizon_sigma))
+                ci_upper_95 = float(new_price * np.exp(1.96 * horizon_sigma))
+            else:
+                ci_lower_95 = ci_lower_68 = ci_upper_68 = ci_upper_95 = None
+
             uncertainty_data.append({
                 'date': stock_mod_df.loc[len(stock_mod_df)-1, "date"],
                 'predicted_price': new_price,
-                'prediction_std': ensemble_std if 'ensemble_std' in dir() else forecast_seq_std,
-                'lower_95': new_price * (1 + forecast_seq_ci_low) if forecast_seq_ci_low != forecast_seq else None,
-                'lower_68': new_price * (1 + np.percentile([forecast_seq, forecast_rf] + ([forecast_xgb] if xgb_model is not None else []), 16) - forecast_price_change) if use_mc_dropout else None,
-                'upper_68': new_price * (1 + np.percentile([forecast_seq, forecast_rf] + ([forecast_xgb] if xgb_model is not None else []), 84) - forecast_price_change) if use_mc_dropout else None,
-                'upper_95': new_price * (1 + forecast_seq_ci_high) if forecast_seq_ci_high != forecast_seq else None,
+                'prediction_std': effective_day_sigma if effective_day_sigma > 0 else day_std,
+                'lower_95': ci_lower_95,
+                'lower_68': ci_lower_68,
+                'upper_68': ci_upper_68,
+                'upper_95': ci_upper_95,
             })
 
             # Store per-model predicted prices for analysis

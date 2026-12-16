@@ -645,6 +645,140 @@ class TestHyperparameterCacheRows(unittest.TestCase):
         self.assertEqual(rows[0]['hyperparameters'], {'alpha': 2.5, 'solver': 'auto'})
 
 
+class TestExportStockPredictionExtended(unittest.TestCase):
+    """Regression tests for future-row slicing and horizon alignment in export_stock_prediction_extended."""
+
+    def _build_history_plus_forecast_df(self, hist_rows=300, future_rows=90):
+        hist_dates = pd.bdate_range('2011-01-03', periods=hist_rows)
+        future_dates = pd.bdate_range('2026-12-10', periods=future_rows)
+        hist_df = pd.DataFrame({
+            'date': hist_dates.astype(str),
+            'close_Price': [10.0 + 0.01 * i for i in range(hist_rows)],
+            'prediction_std': [None] * hist_rows,
+            'std': [None] * hist_rows,
+            'lower_95': [None] * hist_rows,
+            'lower_68': [None] * hist_rows,
+            'upper_68': [None] * hist_rows,
+            'upper_95': [None] * hist_rows,
+        })
+        future_prices = [101.0 + i for i in range(future_rows)]
+        future_df = pd.DataFrame({
+            'date': future_dates.astype(str),
+            'close_Price': future_prices,
+            'prediction_std': [0.02] * future_rows,
+            'std': [0.02] * future_rows,
+            'lower_95': [p * 0.85 for p in future_prices],
+            'lower_68': [p * 0.92 for p in future_prices],
+            'upper_68': [p * 1.08 for p in future_prices],
+            'upper_95': [p * 1.15 for p in future_prices],
+        })
+        return pd.concat([hist_df, future_df], ignore_index=True), future_dates
+
+    @patch('pandas.DataFrame.to_sql', autospec=True)
+    @patch('db_interactions.db_connectors.pandas_mysql_connector')
+    @patch('db_interactions.fetch_secrets.secret_import')
+    def test_exports_only_future_horizon_rows_with_1_indexed_alignment(
+        self, mock_secrets, mock_connector, mock_to_sql
+    ):
+        import datetime
+
+        mock_secrets.return_value = ('host', 'user', 'pass', 'db')
+        fake_engine = MagicMock()
+        mock_connector.return_value = fake_engine
+
+        captured = {}
+
+        def capture_to_sql(self_df, name, con, if_exists, index):  # pylint: disable=unused-argument
+            captured['df'] = self_df.copy()
+
+        mock_to_sql.side_effect = capture_to_sql
+
+        full_df, future_dates = self._build_history_plus_forecast_df(hist_rows=300, future_rows=90)
+        inserted = db_interactions.export_stock_prediction_extended(
+            ticker='BN.PA',
+            prediction_date=datetime.date(2026, 12, 9),
+            forecast_df=full_df,
+            current_price=100.0,
+            model_type='ensemble',
+            prediction_days=90,
+        )
+
+        self.assertEqual(inserted, 3)
+        exported = captured['df']
+        self.assertEqual(exported['prediction_horizon_days'].tolist(), [30, 60, 90])
+        self.assertEqual(exported['predicted_price'].tolist(), [130.0, 160.0, 190.0])
+        self.assertAlmostEqual(exported['predicted_return'].iloc[0], 0.30, places=6)
+        self.assertAlmostEqual(exported['predicted_return'].iloc[2], 0.90, places=6)
+        self.assertEqual(exported['target_date'].iloc[0], future_dates[29].date())
+        self.assertEqual(exported['target_date'].iloc[2], future_dates[89].date())
+        self.assertAlmostEqual(exported['confidence_lower_5'].iloc[2], 190.0 * 0.85, places=6)
+        self.assertAlmostEqual(exported['confidence_upper_95'].iloc[2], 190.0 * 1.15, places=6)
+        self.assertAlmostEqual(exported['prediction_std'].iloc[2], 0.02, places=6)
+
+    @patch('pandas.DataFrame.to_sql', autospec=True)
+    @patch('db_interactions.db_connectors.pandas_mysql_connector')
+    @patch('db_interactions.fetch_secrets.secret_import')
+    def test_auto_extracts_future_rows_when_prediction_days_omitted(
+        self, mock_secrets, mock_connector, mock_to_sql
+    ):
+        import datetime
+
+        mock_secrets.return_value = ('host', 'user', 'pass', 'db')
+        mock_connector.return_value = MagicMock()
+        captured = {}
+
+        def capture_to_sql(self_df, name, con, if_exists, index):  # pylint: disable=unused-argument
+            captured['df'] = self_df.copy()
+
+        mock_to_sql.side_effect = capture_to_sql
+
+        full_df, _ = self._build_history_plus_forecast_df(hist_rows=300, future_rows=90)
+        inserted = db_interactions.export_stock_prediction_extended(
+            ticker='BMY',
+            prediction_date=datetime.date(2026, 12, 9),
+            forecast_df=full_df,
+            current_price=100.0,
+            model_type='ensemble',
+        )
+
+        self.assertEqual(inserted, 3)
+        self.assertEqual(captured['df']['predicted_price'].tolist(), [130.0, 160.0, 190.0])
+
+    @patch('pandas.DataFrame.to_sql', autospec=True)
+    @patch('db_interactions.db_connectors.pandas_mysql_connector')
+    @patch('db_interactions.fetch_secrets.secret_import')
+    def test_preserves_all_90_rows_when_already_sliced_and_prediction_date_is_later(
+        self, mock_secrets, mock_connector, mock_to_sql
+    ):
+        import datetime
+
+        mock_secrets.return_value = ('host', 'user', 'pass', 'db')
+        mock_connector.return_value = MagicMock()
+        captured = {}
+
+        def capture_to_sql(self_df, name, con, if_exists, index):  # pylint: disable=unused-argument
+            captured['df'] = self_df.copy()
+
+        mock_to_sql.side_effect = capture_to_sql
+
+        full_df, future_dates = self._build_history_plus_forecast_df(hist_rows=300, future_rows=90)
+        already_sliced = full_df.tail(90).reset_index(drop=True)
+        inserted = db_interactions.export_stock_prediction_extended(
+            ticker='BN.PA',
+            prediction_date=datetime.date(2026, 12, 15),
+            forecast_df=already_sliced,
+            current_price=100.0,
+            model_type='ensemble',
+            prediction_days=90,
+        )
+
+        self.assertEqual(inserted, 3)
+        exported = captured['df']
+        self.assertEqual(exported['prediction_horizon_days'].tolist(), [30, 60, 90])
+        self.assertEqual(exported['predicted_price'].tolist(), [130.0, 160.0, 190.0])
+        self.assertEqual(exported['target_date'].iloc[2], future_dates[89].date())
+
+
 def run_unit_tests():
     """Run all unit tests and return results"""
     loader = unittest.TestLoader()
@@ -661,6 +795,7 @@ def run_unit_tests():
     suite.addTests(loader.loadTestsFromTestCase(TestImportStockRatioData))
     suite.addTests(loader.loadTestsFromTestCase(TestImportStockDataset))
     suite.addTests(loader.loadTestsFromTestCase(TestHyperparameterCacheRows))
+    suite.addTests(loader.loadTestsFromTestCase(TestExportStockPredictionExtended))
     
     runner = unittest.TextTestRunner(verbosity=2)
     result = runner.run(suite)
